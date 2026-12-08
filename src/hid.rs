@@ -1,15 +1,14 @@
 use crate::acpi::{self, DEV_PERF_MODE};
 use crate::win32::{
-    bring_window_to_front_respecting_pin, hide_main_window_to_tray, read_asus_kbd_level,
-    request_ui_paint, show_screen_osd_popup, sync_asus_kbd_level,
+    hide_main_window_to_tray, read_asus_kbd_level, request_ui_paint, show_screen_osd_popup,
+    sync_asus_kbd_level, toggle_main_window, WINDOW_HIDDEN,
 };
 use hidapi::{HidApi, HidDevice};
-use std::fs;
+use std::sync::atomic::Ordering;
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-/// Logical Aura mode indices (0..=4), mapped to exact ASUS PID_1866 hardware bytes.
 pub const AURA_MODE_COUNT: u8 = 5;
 
 #[derive(Clone, Copy)]
@@ -80,14 +79,13 @@ pub fn aura_mode_name(mode: u8) -> &'static str {
     }
 }
 
-/// Convert logical mode index (0..=4) to exact ASUS N-KEY PID_1866 hardware Aura mode byte.
 fn aura_mode_hw_byte(mode: u8) -> u8 {
     match mode {
         0 => 0x00, // Static
-        1 => 0x01, // Breathing (2-color pulse with msg[9]=0x01)
+        1 => 0x01, // Breathing
         2 => 0x02, // Color Cycle
-        3 => 0x03, // Rainbow Wave across 4 zones + Lightbar
-        _ => 0x0A, // Real hardware Strobe
+        3 => 0x03, // Rainbow Wave
+        _ => 0x0A, // True Hardware Strobe
     }
 }
 
@@ -103,7 +101,6 @@ pub fn kbd_level_name(lvl: u8) -> &'static str {
 struct AsusHidEndpoint {
     dev: HidDevice,
     usage: u16,
-    pid: u16,
 }
 
 struct AsusHidRig {
@@ -122,14 +119,12 @@ impl AsusHidRig {
             for info in api.device_list() {
                 if info.vendor_id() == 0x0B05 && info.usage_page() == 0xFF31 {
                     if let Ok(d) = info.open_device(&api) {
-                        let _ = d.set_blocking_mode(false);
                         let usage = info.usage();
                         let dev_pid = info.product_id();
                         if pid == 0 {
                             pid = dev_pid;
                         }
 
-                        // 0x5A Input/Brightness channel (col04 Usage 0x0076 on ROG Strix G513IM PID_1866)
                         if usage == 0x0076 {
                             let mut init_5a = [0u8; 64];
                             init_5a[0] = 0x5A;
@@ -137,7 +132,6 @@ impl AsusHidRig {
                             let _ = d.send_feature_report(&init_5a);
                         }
 
-                        // 0x5D Aura RGB/Lightbar channel (col05 Usage 0x0079 on ROG Strix G513IM PID_1866)
                         if usage == 0x0079 {
                             let mut primer_b9 = [0u8; 64];
                             primer_b9[0] = 0x5D;
@@ -149,7 +143,6 @@ impl AsusHidRig {
                             init_5d[1..15].copy_from_slice(b"ASUS Tech.Inc.");
                             let _ = d.send_feature_report(&init_5d);
 
-                            // Live hardware capability probe (G-Helper AuraProbe: 0x5D 0x05 0x20 0x31 0x00 0x20)
                             let mut query = [0u8; 64];
                             query[0] = 0x5D;
                             query[1] = 0x05;
@@ -182,11 +175,7 @@ impl AsusHidRig {
                             }
                         }
 
-                        endpoints.push(AsusHidEndpoint {
-                            dev: d,
-                            usage,
-                            pid: dev_pid,
-                        });
+                        endpoints.push(AsusHidEndpoint { dev: d, usage });
                     }
                 }
             }
@@ -209,7 +198,6 @@ impl AsusHidRig {
         self.endpoints.is_empty()
     }
 
-    /// Send 0x5A brightness report strictly via SetFeature to Usage 0x0076 (fallback any).
     fn send_5a_feature(&self, pkt: &[u8; 64]) -> bool {
         let mut any_ok = false;
         let has_76 = self.endpoints.iter().any(|e| e.usage == 0x0076);
@@ -230,8 +218,6 @@ impl AsusHidRig {
         any_ok
     }
 
-    /// Send 0x5D Aura packet via FAST Output Report (dev.write — matching G-Helper AsusHid.Write!)
-    /// strictly to Usage 0x0079, with SetFeature fallback only if Write fails.
     fn send_5d_output(&self, pkt: &[u8; 64]) -> bool {
         let mut any_ok = false;
         let has_79 = self.endpoints.iter().any(|e| e.usage == 0x0079);
@@ -253,6 +239,29 @@ impl AsusHidRig {
     }
 }
 
+fn open_hotkey_input_device() -> Option<HidDevice> {
+    let api = HidApi::new().ok()?;
+    // Prefer Usage 0x0076 (col04 0x5A hotkey input endpoint on PID_1866)
+    for info in api.device_list() {
+        if info.vendor_id() == 0x0B05 && info.usage_page() == 0xFF31 && info.usage() == 0x0076 {
+            if let Ok(d) = info.open_device(&api) {
+                let _ = d.set_blocking_mode(true);
+                return Some(d);
+            }
+        }
+    }
+    // Fallback to any 0xFF31 interface
+    for info in api.device_list() {
+        if info.vendor_id() == 0x0B05 && info.usage_page() == 0xFF31 {
+            if let Ok(d) = info.open_device(&api) {
+                let _ = d.set_blocking_mode(true);
+                return Some(d);
+            }
+        }
+    }
+    None
+}
+
 fn hw_apply_brightness(rig: &AsusHidRig, level: u8) -> bool {
     let clean = level.min(3);
     let mut msg = [0u8; 64];
@@ -266,11 +275,7 @@ fn hw_apply_brightness(rig: &AsusHidRig, level: u8) -> bool {
     ok
 }
 
-/// Exact G-Helper AuraPowerMessage (0x5D 0xBD 0x01) verified live on ROG Strix G513IM PID_1866:
-///   keyb: BootLogo(0x01) | BootKeyb(0x02) | AwakeLogo(0x04) | AwakeKeyb(0x08) | SleepLogo(0x10) | SleepKeyb(0x20)
-///   bar:  AwakeBar(0x01|0x04=0x05) | BootBar(0x02) | SleepBar(0x08)
-///   lid:  BootLid(0x11) | AwakeLid(0x22) | SleepLid(0x44)
-///   rear: BootRear(0x11) | AwakeRear(0x22) | SleepRear(0x44)
+/// Exact G-Helper AuraPowerMessage (0x5D 0xBD 0x01) verified live on ROG Strix G513IM PID_1866.
 fn hw_apply_aura_power(
     rig: &AsusHidRig,
     kbd_awake: bool,
@@ -292,10 +297,10 @@ fn hw_apply_aura_power(
     }
     if boot_sleep {
         if kbd_awake {
-            keyb |= (1 << 0) | (1 << 1) | (1 << 4) | (1 << 5); // Boot + Sleep Keyb & Logo
+            keyb |= (1 << 0) | (1 << 1) | (1 << 4) | (1 << 5);
         }
         if lightbar_awake {
-            bar |= (1 << 1) | (1 << 3); // Boot + Sleep Bar
+            bar |= (1 << 1) | (1 << 3);
             lid |= (1 << 0) | (1 << 4) | (1 << 2) | (1 << 6);
             rear |= (1 << 0) | (1 << 4) | (1 << 2) | (1 << 6);
         }
@@ -312,13 +317,13 @@ fn hw_apply_aura_power(
     pwr[7] = 0xFF;
 
     let ok = rig.send_5d_output(&pwr);
-    std::thread::sleep(Duration::from_millis(6));
+    std::thread::sleep(Duration::from_millis(5));
 
     let mut set_m = [0u8; 64];
     set_m[0] = 0x5D;
     set_m[1] = 0xB5;
     let _ = rig.send_5d_output(&set_m);
-    std::thread::sleep(Duration::from_millis(5));
+    std::thread::sleep(Duration::from_millis(4));
 
     let mut apply_m = [0u8; 64];
     apply_m[0] = 0x5D;
@@ -327,7 +332,6 @@ fn hw_apply_aura_power(
     ok
 }
 
-/// Exact G-Helper AuraMessage + MESSAGE_SET + MESSAGE_APPLY sequence over fast 0x5D Output pipe.
 fn hw_apply_aura(
     rig: &AsusHidRig,
     mode: u8,
@@ -341,13 +345,12 @@ fn hw_apply_aura(
     wake_brightness: Option<u8>,
 ) -> bool {
     let speed_byte = match speed {
-        0 => 0xE1, // Slow
-        2 => 0xF5, // Fast
-        _ => 0xEB, // Normal
+        0 => 0xE1,
+        2 => 0xF5,
+        _ => 0xEB,
     };
     let hw_mode = aura_mode_hw_byte(mode);
 
-    // Exact G-Helper byte 9 rule: 0xFF if black/random, 0x01 for 2-color Breathing, 0x00 otherwise
     let flag9 = if r == 0 && g == 0 && b == 0 {
         0xFF
     } else if mode == 1 {
@@ -359,13 +362,13 @@ fn hw_apply_aura(
     let mut msg = [0u8; 64];
     msg[0] = 0x5D;
     msg[1] = 0xB3;
-    msg[2] = 0x00; // All zones
+    msg[2] = 0x00;
     msg[3] = hw_mode;
     msg[4] = r;
     msg[5] = g;
     msg[6] = b;
     msg[7] = speed_byte;
-    msg[8] = 0x00; // Direction
+    msg[8] = 0x00;
     msg[9] = flag9;
     msg[10] = r2;
     msg[11] = g2;
@@ -380,13 +383,13 @@ fn hw_apply_aura(
     apply_m[1] = 0xB4;
 
     let ok1 = rig.send_5d_output(&msg);
-    std::thread::sleep(Duration::from_millis(5));
+    std::thread::sleep(Duration::from_millis(4));
     let _ = rig.send_5d_output(&set_m);
-    std::thread::sleep(Duration::from_millis(5));
+    std::thread::sleep(Duration::from_millis(4));
     let _ = rig.send_5d_output(&apply_m);
 
     if let Some(lvl) = wake_brightness {
-        std::thread::sleep(Duration::from_millis(5));
+        std::thread::sleep(Duration::from_millis(4));
         let _ = hw_apply_brightness(rig, lvl);
     }
 
@@ -408,9 +411,12 @@ fn update_hid_diagnostics(shared_hid: &Arc<Mutex<HidSharedView>>, rig: &AsusHidR
     }
 }
 
+/// Zero-polling dual-thread HID engine:
+///  - Thread A: Blocks on `hid_rx.recv()` (0.000% CPU idle!) for Aura/Brightness writes.
+///  - Thread B: Blocks on `dev.read_timeout(1800)` (0.000% CPU idle, <1ms reaction!) for ROG/Fn keys
+///              and syncs live brightness from ASUSOptimization while UI is visible.
 pub fn spawn_hid_listener(
     start_hidden: bool,
-    wakeup_path: &'static str,
     init_mode: u8,
     init_speed: u8,
     init_rgb: [u8; 3],
@@ -422,93 +428,57 @@ pub fn spawn_hid_listener(
     shared_hid: Arc<Mutex<HidSharedView>>,
 ) -> Sender<HidCommand> {
     let (hid_tx, hid_rx) = mpsc::channel::<HidCommand>();
+    let last_write_ts = Arc::new(Mutex::new(Instant::now() - Duration::from_secs(5)));
 
-    std::thread::spawn(move || {
-        if start_hidden {
-            std::thread::sleep(Duration::from_millis(600));
-            hide_main_window_to_tray();
-        }
-
-        let mut rig = AsusHidRig::open();
-
-        // Read real-time keyboard brightness from ASUSOptimization on startup if available
-        let startup_lvl = read_asus_kbd_level().unwrap_or(init_lvl).min(3);
-        if let Ok(mut s) = shared_hid.lock() {
-            if s.kbd_level != startup_lvl {
-                s.kbd_level = startup_lvl;
-                s.dirty_settings = true;
-            }
-        }
-
-        // Always restore exact AwakeKeyb + Lightbar power bits on startup!
-        let ok_pwr = hw_apply_aura_power(&rig, init_kbd_zone, init_lightbar, init_boot_sleep);
-        let ok_aura = hw_apply_aura(
-            &rig,
-            init_mode,
-            init_rgb[0],
-            init_rgb[1],
-            init_rgb[2],
-            init_rgb2[0],
-            init_rgb2[1],
-            init_rgb2[2],
-            init_speed,
-            Some(startup_lvl),
-        );
-        update_hid_diagnostics(&shared_hid, &rig, ok_pwr && ok_aura);
-
-        let mut last_key_instant = Instant::now();
-        let mut last_reinit_check = Instant::now();
-        let mut last_reg_poll = Instant::now();
-        let mut last_our_brightness_write = Instant::now() - Duration::from_secs(5);
-        let mut last_observed_reg_lvl = read_asus_kbd_level();
-
-        loop {
-            if fs::metadata(wakeup_path).is_ok() {
-                let _ = fs::remove_file(wakeup_path);
-                bring_window_to_front_respecting_pin();
+    // THREAD A: Blocking HID Command Writer (0.000% CPU when idle)
+    {
+        let shared_w = Arc::clone(&shared_hid);
+        let write_ts_w = Arc::clone(&last_write_ts);
+        std::thread::spawn(move || {
+            if start_hidden {
+                std::thread::sleep(Duration::from_millis(450));
+                hide_main_window_to_tray();
             }
 
-            if rig.is_empty() && last_reinit_check.elapsed() >= Duration::from_secs(4) {
-                last_reinit_check = Instant::now();
-                rig = AsusHidRig::open();
-                update_hid_diagnostics(&shared_hid, &rig, !rig.is_empty());
-            }
+            let mut rig = AsusHidRig::open();
 
-            // Real-time keyboard brightness synchronization every 450ms!
-            // If ASUSOptimization or Fn+F2/F3 changes brightness externally, reflect it live in UI.
-            if last_reg_poll.elapsed() >= Duration::from_millis(450)
-                && last_our_brightness_write.elapsed() >= Duration::from_millis(750)
-            {
-                last_reg_poll = Instant::now();
-                if let Some(live_lvl) = read_asus_kbd_level() {
-                    if last_observed_reg_lvl != Some(live_lvl) {
-                        last_observed_reg_lvl = Some(live_lvl);
-                        let changed = {
-                            let mut s = shared_hid.lock().unwrap();
-                            if s.kbd_level != live_lvl {
-                                s.kbd_level = live_lvl;
-                                s.dirty_settings = true;
-                                true
-                            } else {
-                                false
-                            }
-                        };
-                        if changed {
-                            request_ui_paint();
-                        }
-                    }
+            // Read live brightness from ASUSOptimization on startup (fallback saved setting)
+            let startup_lvl = read_asus_kbd_level().unwrap_or(init_lvl).min(3);
+            if let Ok(mut s) = shared_w.lock() {
+                if s.kbd_level != startup_lvl {
+                    s.kbd_level = startup_lvl;
+                    s.dirty_settings = true;
                 }
             }
 
-            // Drain & coalesce queued HID commands so rapid color/mode changes NEVER lag or glitch!
-            let mut pending_brightness: Option<u8> = None;
-            let mut pending_aura: Option<(u8, u8, u8, u8, u8, u8, u8, u8, Option<u8>)> = None;
-            let mut pending_power: Option<(bool, bool, bool)> = None;
-            let mut need_reinit = false;
-            let mut need_wake_reset = false;
+            // Guarantee Top Keyboard (0x08) + Lightbar (0x05) power bits are cleanly active!
+            let ok_pwr = hw_apply_aura_power(&rig, init_kbd_zone, init_lightbar, init_boot_sleep);
+            let ok_aura = hw_apply_aura(
+                &rig,
+                init_mode,
+                init_rgb[0],
+                init_rgb[1],
+                init_rgb[2],
+                init_rgb2[0],
+                init_rgb2[1],
+                init_rgb2[2],
+                init_speed,
+                Some(startup_lvl),
+            );
+            if let Ok(mut ts) = write_ts_w.lock() {
+                *ts = Instant::now();
+            }
+            update_hid_diagnostics(&shared_w, &rig, ok_pwr && ok_aura);
 
-            while let Ok(cmd) = hid_rx.try_recv() {
-                match cmd {
+            // Blocking receive loop: 0% CPU until a command arrives!
+            while let Ok(first_cmd) = hid_rx.recv() {
+                let mut pending_brightness: Option<u8> = None;
+                let mut pending_aura: Option<(u8, u8, u8, u8, u8, u8, u8, u8, Option<u8>)> = None;
+                let mut pending_power: Option<(bool, bool, bool)> = None;
+                let mut need_reinit = false;
+                let mut need_wake_reset = false;
+
+                let mut apply_cmd = |cmd: HidCommand| match cmd {
                     HidCommand::ReInit => need_reinit = true,
                     HidCommand::WakeAndReset => need_wake_reset = true,
                     HidCommand::SetBrightness(lvl) => pending_brightness = Some(lvl),
@@ -532,238 +502,289 @@ pub fn spawn_hid_listener(
                     } => {
                         pending_power = Some((kbd_awake, lightbar_awake, boot_sleep));
                     }
-                }
-            }
-
-            if need_reinit || need_wake_reset {
-                rig = AsusHidRig::open();
-                let (m, spd, c1, c2, lvl, kz, lb, bs) = {
-                    let mut s = shared_hid.lock().unwrap();
-                    if need_wake_reset {
-                        s.kbd_zone_enabled = true;
-                        if s.kbd_level == 0 {
-                            s.kbd_level = 3;
-                        }
-                        s.dirty_settings = true;
-                    }
-                    (
-                        s.aura_mode,
-                        s.aura_speed,
-                        s.rgb_color,
-                        s.rgb_color2,
-                        s.kbd_level,
-                        s.kbd_zone_enabled,
-                        s.lightbar_enabled,
-                        s.aura_boot_sleep,
-                    )
                 };
-                let ok1 = hw_apply_aura_power(&rig, kz, lb, bs);
-                let ok2 = hw_apply_aura(
-                    &rig,
-                    m,
-                    c1[0],
-                    c1[1],
-                    c1[2],
-                    c2[0],
-                    c2[1],
-                    c2[2],
-                    spd,
-                    Some(lvl),
-                );
-                last_our_brightness_write = Instant::now();
-                last_observed_reg_lvl = Some(lvl);
-                update_hid_diagnostics(&shared_hid, &rig, ok1 && ok2);
-                request_ui_paint();
-            } else {
+
+                apply_cmd(first_cmd);
+                // Coalesce any burst of commands already queued
+                while let Ok(more) = hid_rx.try_recv() {
+                    apply_cmd(more);
+                }
+
+                if need_reinit || need_wake_reset {
+                    rig = AsusHidRig::open();
+                    let (m, spd, c1, c2, lvl, kz, lb, bs) = {
+                        let mut s = shared_w.lock().unwrap();
+                        if need_wake_reset {
+                            s.kbd_zone_enabled = true;
+                            if s.kbd_level == 0 {
+                                s.kbd_level = 3;
+                            }
+                            s.dirty_settings = true;
+                        }
+                        (
+                            s.aura_mode,
+                            s.aura_speed,
+                            s.rgb_color,
+                            s.rgb_color2,
+                            s.kbd_level,
+                            s.kbd_zone_enabled,
+                            s.lightbar_enabled,
+                            s.aura_boot_sleep,
+                        )
+                    };
+                    let ok1 = hw_apply_aura_power(&rig, kz, lb, bs);
+                    let ok2 = hw_apply_aura(
+                        &rig,
+                        m,
+                        c1[0],
+                        c1[1],
+                        c1[2],
+                        c2[0],
+                        c2[1],
+                        c2[2],
+                        spd,
+                        Some(lvl),
+                    );
+                    if let Ok(mut ts) = write_ts_w.lock() {
+                        *ts = Instant::now();
+                    }
+                    update_hid_diagnostics(&shared_w, &rig, ok1 && ok2);
+                    request_ui_paint();
+                    continue;
+                }
+
                 if let Some((ka, la, bs)) = pending_power {
                     if rig.is_empty() {
                         rig = AsusHidRig::open();
                     }
                     let ok = hw_apply_aura_power(&rig, ka, la, bs);
-                    update_hid_diagnostics(&shared_hid, &rig, ok);
+                    update_hid_diagnostics(&shared_w, &rig, ok);
                 }
                 if let Some((mode, r, g, b, r2, g2, b2, speed, wake_br)) = pending_aura {
                     if rig.is_empty() {
                         rig = AsusHidRig::open();
                     }
                     let ok = hw_apply_aura(&rig, mode, r, g, b, r2, g2, b2, speed, wake_br);
-                    if let Some(lvl) = wake_br {
-                        last_our_brightness_write = Instant::now();
-                        last_observed_reg_lvl = Some(lvl);
+                    if wake_br.is_some() {
+                        if let Ok(mut ts) = write_ts_w.lock() {
+                            *ts = Instant::now();
+                        }
                     }
-                    update_hid_diagnostics(&shared_hid, &rig, ok);
+                    update_hid_diagnostics(&shared_w, &rig, ok);
                 }
                 if let Some(lvl) = pending_brightness {
                     if rig.is_empty() {
                         rig = AsusHidRig::open();
                     }
                     let ok = hw_apply_brightness(&rig, lvl);
-                    last_our_brightness_write = Instant::now();
-                    last_observed_reg_lvl = Some(lvl);
-                    update_hid_diagnostics(&shared_hid, &rig, ok);
+                    if let Ok(mut ts) = write_ts_w.lock() {
+                        *ts = Instant::now();
+                    }
+                    update_hid_diagnostics(&shared_w, &rig, ok);
                 }
             }
+        });
+    }
 
-            // Read hardware Fn / ROG special key events
-            let mut caught_code: Option<u8> = None;
-            let mut had_read_error = false;
-            for ep in &rig.endpoints {
+    // THREAD B: Blocking Hardware Key Listener (0.000% CPU idle, <1ms wakeup on ROG / Fn keys!)
+    {
+        let shared_r = Arc::clone(&shared_hid);
+        let tx_keys = hid_tx.clone();
+        let write_ts_r = Arc::clone(&last_write_ts);
+
+        std::thread::spawn(move || {
+            let mut input_dev = open_hotkey_input_device();
+            let mut last_key_instant = Instant::now() - Duration::from_secs(1);
+            let mut last_observed_reg_lvl = read_asus_kbd_level();
+
+            loop {
+                if input_dev.is_none() {
+                    std::thread::sleep(Duration::from_secs(4));
+                    input_dev = open_hotkey_input_device();
+                    continue;
+                }
+
                 let mut buf = [0u8; 64];
-                loop {
-                    match ep.dev.read(&mut buf) {
-                        Ok(0) => break,
-                        Ok(len) => {
-                            if len >= 2 && (buf[0] == 0x5A || buf[0] == 0x5D) {
-                                let c = if buf[1] != 0 {
-                                    buf[1]
-                                } else if len >= 3 {
-                                    buf[2]
-                                } else {
-                                    0
-                                };
-                                if c != 0 {
-                                    caught_code = Some(c);
+                // Blocks inside Windows kernel WaitForSingleObject — 0.000% CPU until a key is pressed
+                // or 1500ms timeout fires for live brightness sync (only when window is visible).
+                let read_res = input_dev.as_ref().unwrap().read_timeout(&mut buf, 1500);
+
+                match read_res {
+                    Ok(0) => {
+                        // Timeout: sync live brightness from ASUSOptimization only when UI is visible
+                        if !WINDOW_HIDDEN.load(Ordering::Relaxed) {
+                            let recent_write = write_ts_r
+                                .lock()
+                                .map(|t| t.elapsed() < Duration::from_millis(900))
+                                .unwrap_or(false);
+                            if !recent_write {
+                                if let Some(live_lvl) = read_asus_kbd_level() {
+                                    if last_observed_reg_lvl != Some(live_lvl) {
+                                        last_observed_reg_lvl = Some(live_lvl);
+                                        let changed = {
+                                            let mut s = shared_r.lock().unwrap();
+                                            if s.kbd_level != live_lvl {
+                                                s.kbd_level = live_lvl;
+                                                s.dirty_settings = true;
+                                                true
+                                            } else {
+                                                false
+                                            }
+                                        };
+                                        if changed {
+                                            request_ui_paint();
+                                        }
+                                    }
                                 }
                             }
-                        }
-                        Err(_) => {
-                            had_read_error = true;
-                            break;
                         }
                     }
-                }
-            }
-
-            if had_read_error && last_reinit_check.elapsed() >= Duration::from_secs(3) {
-                last_reinit_check = Instant::now();
-                rig = AsusHidRig::open();
-                update_hid_diagnostics(&shared_hid, &rig, !rig.is_empty());
-            }
-
-            if let Some(code) = caught_code {
-                if let Ok(mut s) = shared_hid.lock() {
-                    s.last_hid_code = code;
-                }
-
-                if last_key_instant.elapsed() >= Duration::from_millis(190) {
-                    match code {
-                        // Physical ROG Key
-                        0x38 => {
-                            last_key_instant = Instant::now();
-                            bring_window_to_front_respecting_pin();
-                        }
-                        // Fn + F4 (Cycle all 5 Aura Modes)
-                        0xB3 | 0xB2 => {
-                            last_key_instant = Instant::now();
-                            let (new_mode, rgb, rgb2, spd, wake_br) = {
-                                let mut s = shared_hid.lock().unwrap();
-                                s.aura_mode = (s.aura_mode + 1) % AURA_MODE_COUNT;
-                                let wake = if s.kbd_level == 0 {
-                                    s.kbd_level = 2;
-                                    Some(2)
-                                } else {
-                                    None
-                                };
-                                s.dirty_settings = true;
-                                (s.aura_mode, s.rgb_color, s.rgb_color2, s.aura_speed, wake)
-                            };
-                            let _ = hw_apply_aura(
-                                &rig, new_mode, rgb[0], rgb[1], rgb[2], rgb2[0], rgb2[1], rgb2[2],
-                                spd, wake_br,
-                            );
-                            if let Some(w) = wake_br {
-                                last_our_brightness_write = Instant::now();
-                                last_observed_reg_lvl = Some(w);
-                            }
-                            show_screen_osd_popup(&format!(
-                                "Aura Mode: {}",
-                                aura_mode_name(new_mode)
-                            ));
-                            request_ui_paint();
-                        }
-                        // Fn + F5 (Operating Profile cycle)
-                        0xAE | 0x9E => {
-                            last_key_instant = Instant::now();
-                            let cur_perf = {
-                                let s = shared_hid.lock().unwrap();
-                                s.perf_mode
-                            };
-                            let next = match cur_perf {
-                                2 => 0,
-                                0 => 1,
-                                _ => 2,
-                            };
-                            let _ = acpi::acpi_set(DEV_PERF_MODE, next);
-                            let name = match next {
-                                2 => "Silent",
-                                1 => "Turbo",
-                                _ => "Performance",
-                            };
-                            if let Ok(mut s) = shared_hid.lock() {
-                                s.perf_mode = next;
-                                s.fan_mode = 0;
-                                s.dirty_settings = true;
-                                s.status_msg =
-                                    format!("Profile switched to {} (BIOS Auto).", name);
-                            }
-                            show_screen_osd_popup(&format!("Profile: {}", name));
-                            request_ui_paint();
-                        }
-                        // Fn + F2 (Brightness -) & Fn + F3 (Brightness +)
-                        // Smart sync with ASUSOptimization: wait 80ms; if ASUSOptimization already
-                        // changed KeybdLightLevel, adopt its exact hardware level without double-stepping!
-                        0xC5 | 0xC4 => {
-                            last_key_instant = Instant::now();
-                            let before_reg = read_asus_kbd_level();
-                            std::thread::sleep(Duration::from_millis(85));
-                            let after_reg = read_asus_kbd_level();
-
-                            let final_lvl = if let (Some(b), Some(a)) = (before_reg, after_reg) {
-                                if a != b {
-                                    // ASUSOptimization already stepped hardware brightness cleanly!
-                                    a
-                                } else {
-                                    let cur = shared_hid.lock().map(|s| s.kbd_level).unwrap_or(a);
-                                    let next = if code == 0xC5 {
-                                        cur.saturating_sub(1)
-                                    } else {
-                                        (cur + 1).min(3)
-                                    };
-                                    let _ = hw_apply_brightness(&rig, next);
-                                    last_our_brightness_write = Instant::now();
-                                    next
-                                }
+                    Ok(len) => {
+                        if len >= 2 && (buf[0] == 0x5A || buf[0] == 0x5D) {
+                            let code = if buf[1] != 0 {
+                                buf[1]
+                            } else if len >= 3 {
+                                buf[2]
                             } else {
-                                let cur = shared_hid.lock().map(|s| s.kbd_level).unwrap_or(2);
-                                let next = if code == 0xC5 {
-                                    cur.saturating_sub(1)
-                                } else {
-                                    (cur + 1).min(3)
-                                };
-                                let _ = hw_apply_brightness(&rig, next);
-                                last_our_brightness_write = Instant::now();
-                                next
+                                0
                             };
-
-                            last_observed_reg_lvl = Some(final_lvl);
-                            if let Ok(mut s) = shared_hid.lock() {
-                                s.kbd_level = final_lvl;
-                                s.dirty_settings = true;
+                            if code == 0 {
+                                continue;
                             }
-                            show_screen_osd_popup(&format!(
-                                "Keyboard Brightness: {}",
-                                kbd_level_name(final_lvl)
-                            ));
-                            request_ui_paint();
+                            if let Ok(mut s) = shared_r.lock() {
+                                s.last_hid_code = code;
+                            }
+
+                            if last_key_instant.elapsed() < Duration::from_millis(190) {
+                                continue;
+                            }
+
+                            match code {
+                                // Physical ROG Key -> Toggle Open / Hide immediately!
+                                0x38 => {
+                                    last_key_instant = Instant::now();
+                                    toggle_main_window();
+                                }
+                                // Fn + F4 (Cycle all 5 Aura Modes)
+                                0xB3 | 0xB2 => {
+                                    last_key_instant = Instant::now();
+                                    let (new_mode, rgb, rgb2, spd, wake_br) = {
+                                        let mut s = shared_r.lock().unwrap();
+                                        s.aura_mode = (s.aura_mode + 1) % AURA_MODE_COUNT;
+                                        let wake = if s.kbd_level == 0 {
+                                            s.kbd_level = 2;
+                                            Some(2)
+                                        } else {
+                                            None
+                                        };
+                                        s.dirty_settings = true;
+                                        (s.aura_mode, s.rgb_color, s.rgb_color2, s.aura_speed, wake)
+                                    };
+                                    let _ = tx_keys.send(HidCommand::SetAura {
+                                        mode: new_mode,
+                                        r: rgb[0],
+                                        g: rgb[1],
+                                        b: rgb[2],
+                                        r2: rgb2[0],
+                                        g2: rgb2[1],
+                                        b2: rgb2[2],
+                                        speed: spd,
+                                        wake_brightness: wake_br,
+                                    });
+                                    show_screen_osd_popup(&format!(
+                                        "Aura Mode: {}",
+                                        aura_mode_name(new_mode)
+                                    ));
+                                    request_ui_paint();
+                                }
+                                // Fn + F5 (Operating Profile cycle)
+                                0xAE | 0x9E => {
+                                    last_key_instant = Instant::now();
+                                    let cur_perf =
+                                        shared_r.lock().map(|s| s.perf_mode).unwrap_or(0);
+                                    let next = match cur_perf {
+                                        2 => 0,
+                                        0 => 1,
+                                        _ => 2,
+                                    };
+                                    let _ = acpi::acpi_set(DEV_PERF_MODE, next);
+                                    let name = match next {
+                                        2 => "Silent",
+                                        1 => "Turbo",
+                                        _ => "Performance",
+                                    };
+                                    if let Ok(mut s) = shared_r.lock() {
+                                        s.perf_mode = next;
+                                        s.fan_mode = 0;
+                                        s.dirty_settings = true;
+                                        s.status_msg =
+                                            format!("Profile switched to {} (BIOS Auto).", name);
+                                    }
+                                    show_screen_osd_popup(&format!("Profile: {}", name));
+                                    request_ui_paint();
+                                }
+                                // Fn + F2 / Fn + F3: sync cleanly with ASUSOptimization without double-stepping
+                                0xC5 | 0xC4 => {
+                                    last_key_instant = Instant::now();
+                                    let before_reg = read_asus_kbd_level();
+                                    std::thread::sleep(Duration::from_millis(85));
+                                    let after_reg = read_asus_kbd_level();
+
+                                    let final_lvl =
+                                        if let (Some(b), Some(a)) = (before_reg, after_reg) {
+                                            if a != b {
+                                                a
+                                            } else {
+                                                let cur = shared_r
+                                                    .lock()
+                                                    .map(|s| s.kbd_level)
+                                                    .unwrap_or(a);
+                                                let next = if code == 0xC5 {
+                                                    cur.saturating_sub(1)
+                                                } else {
+                                                    (cur + 1).min(3)
+                                                };
+                                                let _ = tx_keys.send(HidCommand::SetBrightness(next));
+                                                next
+                                            }
+                                        } else {
+                                            let cur = shared_r
+                                                .lock()
+                                                .map(|s| s.kbd_level)
+                                                .unwrap_or(2);
+                                            let next = if code == 0xC5 {
+                                                cur.saturating_sub(1)
+                                            } else {
+                                                (cur + 1).min(3)
+                                            };
+                                            let _ = tx_keys.send(HidCommand::SetBrightness(next));
+                                            next
+                                        };
+
+                                    last_observed_reg_lvl = Some(final_lvl);
+                                    if let Ok(mut s) = shared_r.lock() {
+                                        s.kbd_level = final_lvl;
+                                        s.dirty_settings = true;
+                                    }
+                                    show_screen_osd_popup(&format!(
+                                        "Keyboard Brightness: {}",
+                                        kbd_level_name(final_lvl)
+                                    ));
+                                    request_ui_paint();
+                                }
+                                _ => {}
+                            }
                         }
-                        _ => {}
+                    }
+                    Err(_) => {
+                        // Device disconnected (e.g. sleep/wake) — cleanly reopen
+                        input_dev = None;
+                        let _ = tx_keys.send(HidCommand::ReInit);
                     }
                 }
             }
-
-            std::thread::sleep(Duration::from_millis(30));
-        }
-    });
+        });
+    }
 
     hid_tx
 }

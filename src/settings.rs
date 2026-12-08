@@ -2,7 +2,6 @@ use std::fs;
 use std::path::Path;
 
 pub const SETTINGS_PATH: &str = r"D:\Apps\Armory VC\settings_v65.cfg";
-pub const WAKEUP_SIGNAL_PATH: &str = r"D:\Apps\Armory VC\.wakeup";
 
 #[derive(Clone)]
 pub struct AppSettings {

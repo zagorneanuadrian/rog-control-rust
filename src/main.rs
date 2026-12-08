@@ -8,7 +8,6 @@ mod settings;
 mod theme;
 mod win32;
 
-use std::fs;
 use std::os::windows::process::CommandExt;
 use std::process::Command;
 
@@ -16,15 +15,16 @@ fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().collect();
     let start_hidden = args.iter().any(|a| a == "--tray");
 
-    let existing = win32::get_main_hwnd();
-    if !existing.is_null() {
-        let _ = fs::write(settings::WAKEUP_SIGNAL_PATH, "wake");
+    // Fast zero-disk single-instance wakeup via Win32 Named Event
+    if win32::signal_existing_instance_wakeup() {
+        return Ok(());
+    }
+    if !win32::get_main_hwnd().is_null() {
         win32::bring_window_to_front_respecting_pin();
         return Ok(());
     }
 
     if !acpi::has_admin_acpi_access() {
-        let _ = fs::write(settings::WAKEUP_SIGNAL_PATH, "wake");
         let _ = Command::new("schtasks")
             .args(["/run", "/tn", "ROGControl_Admin"])
             .creation_flags(0x08000000)

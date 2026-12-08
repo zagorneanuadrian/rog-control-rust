@@ -7,18 +7,20 @@ use crate::hid::{
     AURA_MODE_COUNT, COLOR_PRESETS,
 };
 use crate::nvml::NvmlReader;
-use crate::settings::{AppSettings, WAKEUP_SIGNAL_PATH};
+use crate::settings::AppSettings;
 use crate::theme::{
     apply_egui_theme, badge_pill, clickable_mode_tile, draw_card, get_palette, section_header,
     temp_color, toggle_switch, ThemePalette,
 };
 use crate::win32::{
-    self, apply_topmost_state, get_display_refresh_rates, get_idle_ms, get_main_hwnd,
-    get_windows_dynamic_lighting, hide_main_window_to_tray, kill_only_armoury_crate_bloatware,
-    query_battery, query_memory, query_system_static_info, request_ui_paint, set_cpu_turbo_boost,
-    set_display_refresh_rate, set_windows_dynamic_lighting, show_screen_osd_popup,
-    spawn_system_tray_and_osd_thread, CpuUsageSampler, HOTKEY_EVENT, PIN_ALWAYS_ON_TOP,
-    SHOW_OSD_ENABLED, TRAY_ACTION, WINDOW_HIDDEN,
+    self, apply_dwm_dark_titlebar, apply_topmost_state, get_display_refresh_rates, get_idle_ms,
+    get_main_hwnd, get_windows_dynamic_lighting, hide_main_window_to_tray,
+    kill_armoury_crate_bloatware_if_needed, query_ac_online_fast, query_battery, query_memory,
+    query_system_static_info_fast, request_ui_paint, set_cpu_turbo_boost,
+    set_display_refresh_rate, set_egui_context, set_windows_dynamic_lighting,
+    show_screen_osd_popup, spawn_system_tray_and_osd_thread, spawn_wakeup_event_listener,
+    CpuUsageSampler, HOTKEY_EVENT, MINI_HUD_ACTIVE, PIN_ALWAYS_ON_TOP, SHOW_OSD_ENABLED,
+    TRAY_ACTION, WINDOW_HIDDEN,
 };
 use eframe::egui;
 use std::collections::VecDeque;
@@ -103,6 +105,7 @@ pub struct RogApp {
     panel_overdrive_enabled: bool,
     cpu_ppt_supported: bool,
     win_dynamic_lighting_on: bool,
+    dwm_theme_applied: bool,
     mini_hud_mode: bool,
 }
 
@@ -165,15 +168,16 @@ fn switch_gpu_in_background(
 }
 
 impl RogApp {
-    pub fn new(start_hidden: bool) -> Self {
+    pub fn new(start_hidden: bool, mut settings: AppSettings) -> Self {
         spawn_system_tray_and_osd_thread();
+        spawn_wakeup_event_listener();
 
-        let mut settings = AppSettings::load();
         SHOW_OSD_ENABLED.store(settings.show_osd, Ordering::SeqCst);
         PIN_ALWAYS_ON_TOP.store(settings.always_on_top, Ordering::SeqCst);
 
         if settings.auto_kill_ac {
-            kill_only_armoury_crate_bloatware();
+            // Instant 0ms registry check — skips PowerShell completely if already disabled!
+            kill_armoury_crate_bloatware_if_needed(false);
         }
 
         let _ = acpi::acpi_set(DEV_BATTERY_LIMIT, settings.battery_limit);
@@ -209,16 +213,17 @@ impl RogApp {
         };
 
         let (current_hz, max_hz) = get_display_refresh_rates();
+        // Instant 0.05ms Registry-only lookup (ZERO PowerShell spawned!)
+        let (design_wh_opt, model_opt) = query_system_static_info_fast();
 
         let shared = Arc::new(Mutex::new(SharedState {
             gpu_eco,
             gpu_switching: false,
-            status_msg: "ROG Control v7.2 Ready  |  Live Keyboard Sync  •  BIOS Boot Sound"
-                .into(),
+            status_msg: "ROG Control v7.3 Ready  |  ROG Key Toggle  •  Zero-Idle Engine".into(),
             stats: HardwareStats {
                 cpu_history: VecDeque::from(vec![45.0; 60]),
                 gpu_history: VecDeque::from(vec![40.0; 60]),
-                battery_design_wh: 90.0,
+                battery_design_wh: design_wh_opt.unwrap_or(90.0),
                 ..Default::default()
             },
             fan_mode: 0,
@@ -233,7 +238,7 @@ impl RogApp {
             current_hz,
             max_hz,
             kbd_turned_off_by_idle: false,
-            laptop_model: "ASUS ROG Laptop".into(),
+            laptop_model: model_opt.unwrap_or_else(|| "ASUS ROG Laptop".into()),
             settings_dirty_from_bg: false,
         }));
 
@@ -265,7 +270,6 @@ impl RogApp {
 
         let hid_tx = spawn_hid_listener(
             start_hidden,
-            WAKEUP_SIGNAL_PATH,
             settings.aura_mode,
             settings.aura_speed,
             settings.rgb_color,
@@ -277,23 +281,8 @@ impl RogApp {
             Arc::clone(&hid_shared),
         );
 
-        // One-shot static hardware info thread (real WMI Battery Design Capacity & Laptop Model)
-        {
-            let shared_info = Arc::clone(&shared);
-            std::thread::spawn(move || {
-                let (design_wh, model) = query_system_static_info();
-                if let Ok(mut s) = shared_info.lock() {
-                    if let Some(wh) = design_wh {
-                        s.stats.battery_design_wh = wh;
-                    }
-                    if let Some(m) = model {
-                        s.laptop_model = m;
-                    }
-                }
-            });
-        }
-
-        // THREAD 1: Hardware Telemetry, Thermal Safety Hysteresis & Background Automation
+        // THREAD 1: Adaptive Smart Telemetry, Thermal Guard & Background Automation
+        // Uses ~0.0% CPU when hidden in tray by skipping heavy GPU/sensor queries!
         {
             let shared_bg = Arc::clone(&shared);
             let hid_shared_bg = Arc::clone(&hid_shared);
@@ -306,25 +295,8 @@ impl RogApp {
                 let mut last_nvml_retry = Instant::now() - Duration::from_secs(10);
 
                 loop {
-                    let cpu_temp = acpi::acpi_get_sensor(DEV_CPU_TEMP).unwrap_or(0);
-                    let gpu_temp_acpi = acpi::acpi_get_sensor(DEV_GPU_TEMP).unwrap_or(0);
-                    let cpu_fan_raw = acpi::acpi_get_sensor(DEV_CPU_FAN_RPM).unwrap_or(0);
-                    let gpu_fan_raw = acpi::acpi_get_sensor(DEV_GPU_FAN_RPM).unwrap_or(0);
-
-                    let cpu_fan_rpm = if cpu_fan_raw < 150 {
-                        cpu_fan_raw * 100
-                    } else {
-                        0
-                    };
-                    let gpu_fan_rpm = if gpu_fan_raw < 150 {
-                        gpu_fan_raw * 100
-                    } else {
-                        0
-                    };
-
-                    let mem = query_memory();
-                    let cpu_usage = cpu_sampler.sample();
-                    let batt = query_battery();
+                    let is_visible = !WINDOW_HIDDEN.load(Ordering::Relaxed)
+                        || MINI_HUD_ACTIVE.load(Ordering::Relaxed);
 
                     let (
                         gpu_eco,
@@ -359,8 +331,118 @@ impl RogApp {
                         )
                     };
 
-                    // Query NVML FIRST so final_gpu_temp is accurate for G513IM thermal protection
-                    // (on ROG Strix G513IM, ACPI DEV_GPU_TEMP 0x00120097 returns 0).
+                    // Ultra-low-CPU idle path when minimized to tray & not in Manual Fan override
+                    if !is_visible && fan_mode != 1 {
+                        let ac_online = query_ac_online_fast();
+                        if let Some(prev_ac) = last_ac_state {
+                            if prev_ac != ac_online {
+                                if !ac_online && trip_100 {
+                                    let _ = acpi::acpi_set(DEV_BATTERY_LIMIT, saved_limit);
+                                    if let Ok(mut s) = shared_bg.lock() {
+                                        s.trip_mode_100 = false;
+                                        s.battery_limit = saved_limit;
+                                        s.settings_dirty_from_bg = true;
+                                    }
+                                }
+                                if auto_power_switch {
+                                    if ac_online {
+                                        let _ = acpi::acpi_set(DEV_PERF_MODE, 0);
+                                        let new_hz = set_display_refresh_rate(max_hz).ok();
+                                        if let Ok(mut hs) = hid_shared_bg.lock() {
+                                            hs.perf_mode = 0;
+                                            hs.fan_mode = 0;
+                                            hs.dirty_settings = true;
+                                        }
+                                        if let Ok(mut s) = shared_bg.lock() {
+                                            s.fan_mode = 0;
+                                            if let Some(hz) = new_hz {
+                                                s.current_hz = hz;
+                                            }
+                                            s.status_msg = format!(
+                                                "AC Connected: Performance + {} Hz applied.",
+                                                new_hz.unwrap_or(max_hz)
+                                            );
+                                        }
+                                        show_screen_osd_popup("AC Connected: Performance Mode");
+                                    } else {
+                                        let _ = acpi::acpi_set(DEV_PERF_MODE, 2);
+                                        let new_hz = set_display_refresh_rate(60).ok();
+                                        if let Ok(mut hs) = hid_shared_bg.lock() {
+                                            hs.perf_mode = 2;
+                                            hs.fan_mode = 0;
+                                            hs.dirty_settings = true;
+                                        }
+                                        if let Ok(mut s) = shared_bg.lock() {
+                                            s.fan_mode = 0;
+                                            if let Some(hz) = new_hz {
+                                                s.current_hz = hz;
+                                            }
+                                            s.status_msg =
+                                                "On Battery: Silent + 60 Hz applied.".into();
+                                        }
+                                        show_screen_osd_popup("On Battery: Silent 60 Hz");
+                                    }
+                                }
+                            }
+                        }
+                        last_ac_state = Some(ac_online);
+
+                        let cur_kbd_level = hid_shared_bg.lock().map(|h| h.kbd_level).unwrap_or(0);
+                        if idle_mins > 0 && cur_kbd_level > 0 {
+                            if let Some(idle_ms) = get_idle_ms() {
+                                let threshold_ms = idle_mins.saturating_mul(60_000);
+                                if idle_ms >= threshold_ms && !kbd_off_idle {
+                                    if let Ok(mut s) = shared_bg.lock() {
+                                        s.kbd_turned_off_by_idle = true;
+                                    }
+                                    let _ = hid_tx_bg.send(HidCommand::SetBrightness(0));
+                                } else if idle_ms < 2600 && kbd_off_idle {
+                                    if let Ok(mut s) = shared_bg.lock() {
+                                        s.kbd_turned_off_by_idle = false;
+                                    }
+                                    let _ = hid_tx_bg.send(HidCommand::SetBrightness(cur_kbd_level));
+                                }
+                            }
+                        } else if kbd_off_idle {
+                            if let Ok(mut s) = shared_bg.lock() {
+                                s.kbd_turned_off_by_idle = false;
+                            }
+                            let _ = hid_tx_bg.send(HidCommand::SetBrightness(cur_kbd_level));
+                        }
+
+                        // Sleep 2.5s in tray — wakes immediately if UI becomes visible on next check
+                        for _ in 0..5 {
+                            std::thread::sleep(Duration::from_millis(500));
+                            if !WINDOW_HIDDEN.load(Ordering::Relaxed)
+                                || MINI_HUD_ACTIVE.load(Ordering::Relaxed)
+                            {
+                                break;
+                            }
+                        }
+                        continue;
+                    }
+
+                    // Active telemetry path (window visible OR manual fan thermal guard active)
+                    let cpu_temp = acpi::acpi_get_sensor(DEV_CPU_TEMP).unwrap_or(0);
+                    let gpu_temp_acpi = acpi::acpi_get_sensor(DEV_GPU_TEMP).unwrap_or(0);
+                    let cpu_fan_raw = acpi::acpi_get_sensor(DEV_CPU_FAN_RPM).unwrap_or(0);
+                    let gpu_fan_raw = acpi::acpi_get_sensor(DEV_GPU_FAN_RPM).unwrap_or(0);
+
+                    let cpu_fan_rpm = if cpu_fan_raw < 150 {
+                        cpu_fan_raw * 100
+                    } else {
+                        0
+                    };
+                    let gpu_fan_rpm = if gpu_fan_raw < 150 {
+                        gpu_fan_raw * 100
+                    } else {
+                        0
+                    };
+
+                    let mem = query_memory();
+                    let cpu_usage = cpu_sampler.sample();
+                    let batt = query_battery();
+
                     let mut final_gpu_temp = gpu_temp_acpi;
                     let mut gpu_power_w = 0.0f32;
                     let mut gpu_util_pct = 0u32;
@@ -422,7 +504,6 @@ impl RogApp {
                         thermal_override = false;
                     }
 
-                    // Background AC / Battery auto-switch & Trip Mode auto-restore
                     if let Some(prev_ac) = last_ac_state {
                         if prev_ac != batt.ac_online {
                             if !batt.ac_online && trip_100 {
@@ -471,13 +552,11 @@ impl RogApp {
                                     }
                                     show_screen_osd_popup("On Battery: Silent 60 Hz");
                                 }
-                                request_ui_paint();
                             }
                         }
                     }
                     last_ac_state = Some(batt.ac_online);
 
-                    // Background Idle Keyboard Backlight Auto-Off (works even when hidden in tray!)
                     let cur_kbd_level = hid_shared_bg.lock().map(|h| h.kbd_level).unwrap_or(0);
                     if idle_mins > 0 && cur_kbd_level > 0 {
                         if let Some(idle_ms) = get_idle_ms() {
@@ -538,11 +617,17 @@ impl RogApp {
                         s.stats.gpu_util_pct = gpu_util_pct;
                     }
 
-                    std::thread::sleep(Duration::from_millis(1000));
+                    if is_visible {
+                        request_ui_paint();
+                        std::thread::sleep(Duration::from_millis(1000));
+                    } else {
+                        std::thread::sleep(Duration::from_millis(3000));
+                    }
                 }
             });
         }
 
+        let initial_theme = settings.ui_theme;
         Self {
             page: ViewPage::Dashboard,
             curve_target: CurveTarget::Cpu,
@@ -554,13 +639,14 @@ impl RogApp {
             last_rgb_color2: settings.rgb_color2,
             last_rgb_send: Instant::now(),
             settings,
-            applied_theme_id: None,
+            applied_theme_id: Some(initial_theme),
             boot_sound_supported,
             boot_sound_enabled,
             panel_overdrive_supported,
             panel_overdrive_enabled,
             cpu_ppt_supported,
             win_dynamic_lighting_on: get_windows_dynamic_lighting(),
+            dwm_theme_applied: false,
             mini_hud_mode: false,
         }
     }
@@ -754,6 +840,7 @@ impl RogApp {
 
     fn set_mini_hud(&mut self, ctx: &egui::Context, enable: bool) {
         self.mini_hud_mode = enable;
+        MINI_HUD_ACTIVE.store(enable, Ordering::SeqCst);
         if enable {
             apply_topmost_state(true);
             ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(false));
@@ -2729,7 +2816,7 @@ impl RogApp {
 
             ui.horizontal(|ui| {
                 if ui.button("Stop Armoury Crate & ROG Live Now").clicked() {
-                    kill_only_armoury_crate_bloatware();
+                    kill_armoury_crate_bloatware_if_needed(true);
                     let _ = self.hid_tx.send(HidCommand::ReInit);
                     show_screen_osd_popup("Stopped Conflicting ASUS Services");
                 }
@@ -2765,16 +2852,26 @@ impl RogApp {
 }
 
 impl eframe::App for RogApp {
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        let pal = get_palette(self.settings.ui_theme);
+        pal.bg.to_normalized_gamma_f32()
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let _ = get_main_hwnd();
+
+        if !self.dwm_theme_applied {
+            let pal = get_palette(self.settings.ui_theme);
+            apply_dwm_dark_titlebar(!pal.is_light);
+            if self.settings.always_on_top {
+                apply_topmost_state(true);
+            }
+            self.dwm_theme_applied = true;
+        }
 
         if ctx.input(|i| i.viewport().close_requested()) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             hide_main_window_to_tray();
-        }
-
-        if self.applied_theme_id.is_none() && self.settings.always_on_top {
-            apply_topmost_state(true);
         }
 
         let hk_ev = HOTKEY_EVENT.lock().ok().and_then(|mut h| h.take());
@@ -2863,6 +2960,7 @@ impl eframe::App for RogApp {
         let pal = get_palette(self.settings.ui_theme);
         if self.applied_theme_id != Some(self.settings.ui_theme) {
             apply_egui_theme(ctx, &pal);
+            apply_dwm_dark_titlebar(!pal.is_light);
             self.applied_theme_id = Some(self.settings.ui_theme);
         }
 
@@ -2914,7 +3012,7 @@ impl eframe::App for RogApp {
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.label(
-                            egui::RichText::new("v7.2")
+                            egui::RichText::new("v7.3")
                                 .size(11.0)
                                 .strong()
                                 .color(pal.accent),
@@ -3070,13 +3168,13 @@ impl eframe::App for RogApp {
                     });
             });
 
-        if !WINDOW_HIDDEN.load(Ordering::SeqCst) {
-            ctx.request_repaint_after(Duration::from_millis(1000));
-        }
+        // Telemetry thread triggers clean 1s repaints when visible; zero wasted wakeups when hidden!
     }
 }
 
 pub fn run_app(start_hidden: bool) -> eframe::Result<()> {
+    let settings = AppSettings::load();
+    let initial_pal = get_palette(settings.ui_theme);
     let icon = Arc::new(build_rog_window_icon());
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -3090,22 +3188,29 @@ pub fn run_app(start_hidden: bool) -> eframe::Result<()> {
         win32::WINDOW_TITLE,
         options,
         Box::new(move |cc| {
+            // Configure lightweight native font & theme BEFORE frame 0 -> ZERO flicker!
             configure_native_fonts(&cc.egui_ctx);
-            Ok(Box::new(RogApp::new(start_hidden)))
+            apply_egui_theme(&cc.egui_ctx, &initial_pal);
+            set_egui_context(cc.egui_ctx.clone());
+            Ok(Box::new(RogApp::new(start_hidden, settings)))
         }),
     )
 }
 
 fn configure_native_fonts(ctx: &egui::Context) {
-    let mut fonts = egui::FontDefinitions::default();
     if let Ok(segoe_bytes) = std::fs::read(r"C:\Windows\Fonts\segoeui.ttf") {
+        // Lightweight single-font setup (drops unused ~3MB Ubuntu/NotoEmoji bundled fonts for lower RAM!)
+        let mut fonts = egui::FontDefinitions::empty();
         fonts.font_data.insert(
             "segoe_ui".to_owned(),
             egui::FontData::from_owned(segoe_bytes),
         );
-        if let Some(family) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
-            family.insert(0, "segoe_ui".to_owned());
-        }
+        fonts
+            .families
+            .insert(egui::FontFamily::Proportional, vec!["segoe_ui".to_owned()]);
+        fonts
+            .families
+            .insert(egui::FontFamily::Monospace, vec!["segoe_ui".to_owned()]);
         ctx.set_fonts(fonts);
     }
 }

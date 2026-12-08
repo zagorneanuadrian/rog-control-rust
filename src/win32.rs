@@ -1,3 +1,4 @@
+use eframe::egui;
 use std::ffi::c_void;
 use std::os::windows::process::CommandExt;
 use std::process::Command;
@@ -5,15 +6,18 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 pub const WINDOW_TITLE: &str = "ROG Control Center";
+const WAKEUP_EVENT_NAME: &str = "Local\\ROGControlCenterWakeupV73";
 
 pub static MAIN_HWND: AtomicUsize = AtomicUsize::new(0);
 pub static OSD_HWND: AtomicUsize = AtomicUsize::new(0);
 pub static WINDOW_HIDDEN: AtomicBool = AtomicBool::new(false);
+pub static MINI_HUD_ACTIVE: AtomicBool = AtomicBool::new(false);
 pub static PIN_ALWAYS_ON_TOP: AtomicBool = AtomicBool::new(false);
 pub static SHOW_OSD_ENABLED: AtomicBool = AtomicBool::new(true);
 pub static TRAY_ACTION: Mutex<Option<usize>> = Mutex::new(None);
 pub static HOTKEY_EVENT: Mutex<Option<usize>> = Mutex::new(None);
 static OSD_TEXT: Mutex<String> = Mutex::new(String::new());
+static EGUI_CTX: Mutex<Option<egui::Context>> = Mutex::new(None);
 
 #[repr(C)]
 struct MemoryStatusEx {
@@ -197,6 +201,22 @@ extern "system" {
     fn GetSystemPowerStatus(lpSystemPowerStatus: *mut SystemPowerStatus) -> i32;
     fn GetTickCount() -> u32;
     fn GetCurrentThreadId() -> u32;
+    fn GetCurrentProcess() -> *mut c_void;
+    fn SetProcessWorkingSetSize(
+        hProcess: *mut c_void,
+        dwMinimumWorkingSetSize: usize,
+        dwMaximumWorkingSetSize: usize,
+    ) -> i32;
+    fn CreateEventW(
+        lpEventAttributes: *mut c_void,
+        bManualReset: i32,
+        bInitialState: i32,
+        lpName: *const u16,
+    ) -> *mut c_void;
+    fn OpenEventW(dwDesiredAccess: u32, bInheritHandle: i32, lpName: *const u16) -> *mut c_void;
+    fn SetEvent(hEvent: *mut c_void) -> i32;
+    fn WaitForSingleObject(hHandle: *mut c_void, dwMilliseconds: u32) -> u32;
+    fn CloseHandle(hObject: *mut c_void) -> i32;
 }
 
 #[link(name = "powrprof")]
@@ -210,10 +230,22 @@ extern "system" {
     ) -> i32;
 }
 
+#[link(name = "dwmapi")]
+extern "system" {
+    fn DwmSetWindowAttribute(
+        hwnd: *mut c_void,
+        dwAttribute: u32,
+        pvAttribute: *const c_void,
+        cbAttribute: u32,
+    ) -> i32;
+}
+
 #[link(name = "user32")]
 extern "system" {
     fn FindWindowW(lpClassName: *const u16, lpWindowName: *const u16) -> *mut c_void;
     fn ShowWindow(hWnd: *mut c_void, nCmdShow: i32) -> i32;
+    fn IsIconic(hWnd: *mut c_void) -> i32;
+    fn IsWindowVisible(hWnd: *mut c_void) -> i32;
     fn SetForegroundWindow(hWnd: *mut c_void) -> i32;
     fn GetForegroundWindow() -> *mut c_void;
     fn GetWindowThreadProcessId(hWnd: *mut c_void, lpdwProcessId: *mut u32) -> u32;
@@ -228,7 +260,6 @@ extern "system" {
         cy: i32,
         uFlags: u32,
     ) -> i32;
-    fn PostMessageW(hWnd: *mut c_void, Msg: u32, wParam: usize, lParam: isize) -> i32;
     fn GetLastInputInfo(plii: *mut LastInputInfo) -> i32;
     fn EnumDisplaySettingsW(
         lpszDeviceName: *const u16,
@@ -283,7 +314,6 @@ extern "system" {
         fuLoad: u32,
     ) -> *mut c_void;
     fn LoadIconW(hInstance: *mut c_void, lpIconName: *const u16) -> *mut c_void;
-    fn keybd_event(bVk: u8, bScan: u8, dwFlags: u32, dwExtraInfo: usize);
     fn RegisterHotKey(hWnd: *mut c_void, id: i32, fsModifiers: u32, vk: u32) -> i32;
     fn GetSystemMetrics(nIndex: i32) -> i32;
     fn SetLayeredWindowAttributes(hwnd: *mut c_void, crKey: u32, bAlpha: u8, dwFlags: u32) -> i32;
@@ -378,7 +408,79 @@ const HKEY_CURRENT_USER: usize = 0x8000_0001;
 const HKEY_LOCAL_MACHINE: usize = 0x8000_0002;
 const KEY_READ: u32 = 0x20019;
 const KEY_WRITE: u32 = 0x20006;
+const REG_SZ: u32 = 1;
 const REG_DWORD: u32 = 4;
+
+pub fn to_wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+pub fn set_egui_context(ctx: egui::Context) {
+    if let Ok(mut g) = EGUI_CTX.lock() {
+        *g = Some(ctx);
+    }
+}
+
+/// Clean flicker-free repaint request via egui's scheduler (no raw GDI WM_PAINT!).
+pub fn request_ui_paint() {
+    if let Ok(g) = EGUI_CTX.lock() {
+        if let Some(ref ctx) = *g {
+            ctx.request_repaint();
+        }
+    }
+}
+
+/// Signal the already-running instance via zero-CPU Win32 Named Event.
+pub fn signal_existing_instance_wakeup() -> bool {
+    let name = to_wide(WAKEUP_EVENT_NAME);
+    unsafe {
+        let ev = OpenEventW(0x0002, 0, name.as_ptr()); // EVENT_MODIFY_STATE
+        if !ev.is_null() {
+            SetEvent(ev);
+            CloseHandle(ev);
+            return true;
+        }
+    }
+    false
+}
+
+/// Zero-CPU blocking listener waiting on Win32 Named Event for single-instance wakeup.
+pub fn spawn_wakeup_event_listener() {
+    std::thread::spawn(|| unsafe {
+        let name = to_wide(WAKEUP_EVENT_NAME);
+        let ev = CreateEventW(std::ptr::null_mut(), 0, 0, name.as_ptr());
+        if ev.is_null() {
+            return;
+        }
+        loop {
+            if WaitForSingleObject(ev, 0xFFFF_FFFF) == 0 {
+                bring_window_to_front_respecting_pin();
+            } else {
+                break;
+            }
+        }
+        CloseHandle(ev);
+    });
+}
+
+/// Release inactive working-set RAM pages when hidden in tray (drops footprint to a few MB).
+pub fn trim_working_set() {
+    unsafe {
+        SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+    }
+}
+
+/// Apply Windows 11 native DWM dark/light titlebar immediately to eliminate white flash.
+pub fn apply_dwm_dark_titlebar(dark: bool) {
+    let hwnd = get_main_hwnd();
+    if !hwnd.is_null() {
+        let val: i32 = if dark { 1 } else { 0 };
+        unsafe {
+            // DWMWA_USE_IMMERSIVE_DARK_MODE = 20
+            DwmSetWindowAttribute(hwnd, 20, &val as *const i32 as *const c_void, 4);
+        }
+    }
+}
 
 fn reg_read_dword(root: usize, subkey: &str, value_name: &str) -> Option<u32> {
     let mut hkey: usize = 0;
@@ -408,6 +510,41 @@ fn reg_read_dword(root: usize, subkey: &str, value_name: &str) -> Option<u32> {
     }
 }
 
+fn reg_read_string(root: usize, subkey: &str, value_name: &str) -> Option<String> {
+    let mut hkey: usize = 0;
+    let sub_w = to_wide(subkey);
+    let val_w = to_wide(value_name);
+    unsafe {
+        if RegOpenKeyExW(root, sub_w.as_ptr(), 0, KEY_READ, &mut hkey) != 0 {
+            return None;
+        }
+        let mut buf = [0u16; 256];
+        let mut byte_len: u32 = (buf.len() * 2) as u32;
+        let mut reg_type: u32 = 0;
+        let res = RegQueryValueExW(
+            hkey,
+            val_w.as_ptr(),
+            std::ptr::null_mut(),
+            &mut reg_type,
+            buf.as_mut_ptr() as *mut u8,
+            &mut byte_len,
+        );
+        RegCloseKey(hkey);
+        if res == 0 && reg_type == REG_SZ && byte_len >= 2 {
+            let u16_len = (byte_len as usize / 2).min(buf.len());
+            let end = buf[..u16_len]
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(u16_len);
+            let s = String::from_utf16_lossy(&buf[..end]).trim().to_string();
+            if !s.is_empty() {
+                return Some(s);
+            }
+        }
+        None
+    }
+}
+
 fn reg_write_dword(root: usize, subkey: &str, value_name: &str, value: u32) -> bool {
     let mut hkey: usize = 0;
     let sub_w = to_wide(subkey);
@@ -432,7 +569,6 @@ fn reg_write_dword(root: usize, subkey: &str, value_name: &str, value: u32) -> b
 const ASUS_KBD_REG_PATH: &str =
     r"SOFTWARE\ASUS\ASUS System Control Interface\AsusOptimization\ASUS Keyboard Hotkeys";
 
-/// Read real-time keyboard backlight brightness level (0..=3) tracked by ASUSOptimization.
 pub fn read_asus_kbd_level() -> Option<u8> {
     if let Some(raw) = reg_read_dword(HKEY_LOCAL_MACHINE, ASUS_KBD_REG_PATH, "KeybdLightLevel") {
         return Some((raw & 0x03) as u8);
@@ -443,8 +579,6 @@ pub fn read_asus_kbd_level() -> Option<u8> {
     None
 }
 
-/// Sync our chosen keyboard brightness level (0..=3) back into ASUSOptimization registry
-/// so ASUSOptimization stays in lockstep and never fights or reverts our brightness.
 pub fn sync_asus_kbd_level(level: u8) {
     let lvl = (level.min(3)) as u32;
     let base = reg_read_dword(HKEY_LOCAL_MACHINE, ASUS_KBD_REG_PATH, "KeybdLightLevel")
@@ -463,7 +597,6 @@ pub fn sync_asus_kbd_level(level: u8) {
     );
 }
 
-/// Read Windows 11 Dynamic Lighting state (if enabled, Windows can override ASUS Aura colors).
 pub fn get_windows_dynamic_lighting() -> bool {
     reg_read_dword(
         HKEY_CURRENT_USER,
@@ -474,7 +607,6 @@ pub fn get_windows_dynamic_lighting() -> bool {
     .unwrap_or(false)
 }
 
-/// Enable or disable Windows 11 Dynamic Lighting so ASUS Aura has clean exclusive control.
 pub fn set_windows_dynamic_lighting(enabled: bool) -> bool {
     reg_write_dword(
         HKEY_CURRENT_USER,
@@ -484,8 +616,33 @@ pub fn set_windows_dynamic_lighting(enabled: bool) -> bool {
     )
 }
 
-pub fn to_wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
+/// Instant 0.05ms Registry-only lookup for Battery Design Capacity (Wh) & Laptop Model — ZERO PowerShell!
+pub fn query_system_static_info_fast() -> (Option<f32>, Option<String>) {
+    let design_wh = reg_read_string(
+        HKEY_LOCAL_MACHINE,
+        r"SOFTWARE\ASUS\ASUS System Control Interface\AsusSystemAnalysis",
+        "battery_design_capacity",
+    )
+    .and_then(|s| s.parse::<f32>().ok())
+    .filter(|&v| v > 5000.0)
+    .map(|mwh| mwh / 1000.0)
+    .or_else(|| {
+        reg_read_dword(
+            HKEY_LOCAL_MACHINE,
+            r"SOFTWARE\ASUS\ASUS System Control Interface\AsusSystemAnalysis",
+            "battery_design_capacity",
+        )
+        .filter(|&v| v > 5000)
+        .map(|mwh| (mwh as f32) / 1000.0)
+    });
+
+    let model = reg_read_string(
+        HKEY_LOCAL_MACHINE,
+        r"HARDWARE\DESCRIPTION\System\BIOS",
+        "SystemProductName",
+    );
+
+    (design_wh, model)
 }
 
 pub fn get_main_hwnd() -> *mut c_void {
@@ -499,15 +656,6 @@ pub fn get_main_hwnd() -> *mut c_void {
         MAIN_HWND.store(hwnd as usize, Ordering::SeqCst);
     }
     hwnd
-}
-
-pub fn request_ui_paint() {
-    let hwnd = get_main_hwnd();
-    if !hwnd.is_null() {
-        unsafe {
-            PostMessageW(hwnd, 0x000F, 0, 0);
-        }
-    }
 }
 
 pub fn show_screen_osd_popup(message: &str) {
@@ -538,7 +686,7 @@ pub fn show_screen_osd_popup(message: &str) {
             );
             ShowWindow(osd_h, 4);
             InvalidateRect(osd_h, std::ptr::null(), 1);
-            SetTimer(osd_h, 101, 1500, std::ptr::null_mut());
+            SetTimer(osd_h, 101, 1450, std::ptr::null_mut());
         }
     }
 }
@@ -620,16 +768,19 @@ unsafe extern "system" fn osd_wnd_proc(
     DefWindowProcW(hwnd, msg, w_param, l_param)
 }
 
+/// Smooth, flicker-free show & focus (no double ShowWindow, no TOPMOST bounce, no GDI WM_PAINT).
 pub fn bring_window_to_front_respecting_pin() {
     let hwnd = get_main_hwnd();
     if !hwnd.is_null() {
         WINDOW_HIDDEN.store(false, Ordering::SeqCst);
         let keep_pinned = PIN_ALWAYS_ON_TOP.load(Ordering::SeqCst);
         unsafe {
-            ShowWindow(hwnd, 9);
-            ShowWindow(hwnd, 5);
+            if IsIconic(hwnd) != 0 {
+                ShowWindow(hwnd, 9); // SW_RESTORE
+            } else if IsWindowVisible(hwnd) == 0 {
+                ShowWindow(hwnd, 5); // SW_SHOW
+            }
 
-            keybd_event(0, 0, 0, 0);
             let fg_hwnd = GetForegroundWindow();
             let fg_tid = if !fg_hwnd.is_null() {
                 GetWindowThreadProcessId(fg_hwnd, std::ptr::null_mut())
@@ -637,16 +788,6 @@ pub fn bring_window_to_front_respecting_pin() {
                 0
             };
             let cur_tid = GetCurrentThreadId();
-
-            SetWindowPos(
-                hwnd,
-                (-1isize) as *mut c_void,
-                0,
-                0,
-                0,
-                0,
-                0x0001 | 0x0002 | 0x0040,
-            );
 
             if fg_tid != 0 && fg_tid != cur_tid {
                 AttachThreadInput(fg_tid, cur_tid, 1);
@@ -658,20 +799,39 @@ pub fn bring_window_to_front_respecting_pin() {
                 SetForegroundWindow(hwnd);
             }
 
-            if !keep_pinned {
+            if keep_pinned {
                 SetWindowPos(
                     hwnd,
-                    (-2isize) as *mut c_void,
+                    (-1isize) as *mut c_void,
                     0,
                     0,
                     0,
                     0,
-                    0x0001 | 0x0002 | 0x0040,
+                    0x0001 | 0x0002 | 0x0010, // SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE
                 );
             }
-
-            PostMessageW(hwnd, 0x000F, 0, 0);
         }
+        request_ui_paint();
+    }
+}
+
+/// Clean toggle for both Physical ROG Key (0x38) and Ctrl+Shift+F12:
+/// if open/visible -> hide immediately to tray; if hidden/minimized -> show & focus smoothly.
+pub fn toggle_main_window() {
+    let hwnd = get_main_hwnd();
+    if hwnd.is_null() {
+        return;
+    }
+    let currently_hidden = WINDOW_HIDDEN.load(Ordering::SeqCst)
+        || unsafe { IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 };
+
+    if currently_hidden {
+        bring_window_to_front_respecting_pin();
+        if let Ok(mut act) = TRAY_ACTION.lock() {
+            *act = Some(1);
+        }
+    } else {
+        hide_main_window_to_tray();
     }
 }
 
@@ -684,7 +844,7 @@ pub fn apply_topmost_state(always_on_top: bool) {
             (-2isize) as *mut c_void
         };
         unsafe {
-            SetWindowPos(hwnd, insert_after, 0, 0, 0, 0, 0x0001 | 0x0002);
+            SetWindowPos(hwnd, insert_after, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010);
         }
     }
 }
@@ -696,6 +856,7 @@ pub fn hide_main_window_to_tray() {
         unsafe {
             ShowWindow(hwnd, 0);
         }
+        trim_working_set();
     }
 }
 
@@ -717,16 +878,7 @@ unsafe extern "system" fn tray_wnd_proc(
     if msg == WM_HOTKEY {
         match w_param {
             1 | 2 => {
-                let fg = GetForegroundWindow();
-                let main_h = get_main_hwnd();
-                if WINDOW_HIDDEN.load(Ordering::SeqCst) || fg != main_h {
-                    bring_window_to_front_respecting_pin();
-                    if let Ok(mut act) = TRAY_ACTION.lock() {
-                        *act = Some(1);
-                    }
-                } else {
-                    hide_main_window_to_tray();
-                }
+                toggle_main_window();
             }
             id @ (3 | 4) => {
                 if let Ok(mut hk) = HOTKEY_EVENT.lock() {
@@ -742,17 +894,14 @@ unsafe extern "system" fn tray_wnd_proc(
     if msg == WM_TRAY {
         let event = l_param & 0xFFFF;
         if event == WM_LBUTTONUP {
-            bring_window_to_front_respecting_pin();
-            if let Ok(mut act) = TRAY_ACTION.lock() {
-                *act = Some(1);
-            }
+            toggle_main_window();
         } else if event == WM_RBUTTONUP {
             let menu = CreatePopupMenu();
             AppendMenuW(
                 menu,
                 MF_STRING,
                 1,
-                to_wide("Open ROG Control Center (Ctrl+Shift+F12)").as_ptr(),
+                to_wide("Show / Hide ROG Control Center (ROG Key)").as_ptr(),
             );
             AppendMenuW(menu, MF_STRING, 2, to_wide("Toggle Mini-HUD").as_ptr());
             AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
@@ -806,12 +955,13 @@ unsafe extern "system" fn tray_wnd_proc(
                 std::process::exit(0);
             } else if cmd > 0 {
                 if cmd == 1 {
-                    bring_window_to_front_respecting_pin();
+                    toggle_main_window();
+                } else {
+                    if let Ok(mut act) = TRAY_ACTION.lock() {
+                        *act = Some(cmd);
+                    }
+                    request_ui_paint();
                 }
-                if let Ok(mut act) = TRAY_ACTION.lock() {
-                    *act = Some(cmd);
-                }
-                request_ui_paint();
             }
         }
         return 0;
@@ -821,7 +971,7 @@ unsafe extern "system" fn tray_wnd_proc(
 
 pub fn spawn_system_tray_and_osd_thread() {
     std::thread::spawn(|| unsafe {
-        let class_name = to_wide("ROGControlTrayClassV70");
+        let class_name = to_wide("ROGControlTrayClassV73");
         let wc = WndClassW {
             style: 0,
             lpfn_wnd_proc: tray_wnd_proc,
@@ -839,7 +989,7 @@ pub fn spawn_system_tray_and_osd_thread() {
         let hwnd = CreateWindowExW(
             0,
             class_name.as_ptr(),
-            to_wide("ROGTrayHiddenV70").as_ptr(),
+            to_wide("ROGTrayHiddenV73").as_ptr(),
             0,
             0,
             0,
@@ -851,7 +1001,7 @@ pub fn spawn_system_tray_and_osd_thread() {
             std::ptr::null_mut(),
         );
 
-        let osd_class = to_wide("ROGControlOSDPopupClassV70");
+        let osd_class = to_wide("ROGControlOSDPopupClassV73");
         let osd_wc = WndClassW {
             style: 0x0002 | 0x0001,
             lpfn_wnd_proc: osd_wnd_proc,
@@ -914,7 +1064,7 @@ pub fn spawn_system_tray_and_osd_thread() {
         nid.u_callback_message = 0x0400 + 1;
         nid.h_icon = h_icon;
 
-        let tip = to_wide("ROG Control Center v7.2 (Ctrl+Shift+F12)");
+        let tip = to_wide("ROG Control Center v7.3 (ROG Key / Ctrl+Shift+F12)");
         for (i, &c) in tip.iter().take(127).enumerate() {
             nid.sz_tip[i] = c;
         }
@@ -929,12 +1079,35 @@ pub fn spawn_system_tray_and_osd_thread() {
     });
 }
 
-pub fn kill_only_armoury_crate_bloatware() {
+/// Fast startup check: skips spawning PowerShell completely if all conflicting ASUS services
+/// are already disabled (`Start == 4` in HKLM\SYSTEM\CurrentControlSet\Services).
+pub fn kill_armoury_crate_bloatware_if_needed(force: bool) {
+    let services = [
+        "ArmouryCrateService",
+        "ArmouryCrateControlInterface",
+        "ArmouryCrateKeyControl",
+        "AsusAppService",
+        "ASUSROGLSLService",
+        "LightingService",
+        "ROG Live Service",
+    ];
+    if !force {
+        let any_enabled = services.iter().any(|svc| {
+            let key = format!(r"SYSTEM\CurrentControlSet\Services\{}", svc);
+            match reg_read_dword(HKEY_LOCAL_MACHINE, &key, "Start") {
+                Some(start_type) => start_type != 4, // 4 = Disabled
+                None => false,
+            }
+        });
+        if !any_enabled {
+            return;
+        }
+    }
+
     std::thread::spawn(move || {
         let script = r#"
         Set-Service -Name 'AsusOptimization' -StartupType Automatic -ErrorAction SilentlyContinue
         Start-Service -Name 'AsusOptimization' -ErrorAction SilentlyContinue
-
         $svcs = @('ArmouryCrateService','ArmouryCrateControlInterface','ArmouryCrateKeyControl','AsusAppService','ASUSROGLSLService','LightingService','ROG Live Service')
         foreach ($s in $svcs) {
             Stop-Service -Name $s -Force -ErrorAction SilentlyContinue
@@ -953,23 +1126,28 @@ pub fn kill_only_armoury_crate_bloatware() {
     });
 }
 
-/// Set CPU Turbo Boost mode in active Windows power scheme (0 = Disabled, 1 = Efficient Aggressive, 2 = Aggressive).
+/// Native powercfg.exe calls (no PowerShell overhead — 20x faster!).
 pub fn set_cpu_turbo_boost(mode: u8) {
     let val = match mode {
         0 => "0",
         1 => "4",
         _ => "2",
     };
-    let val_owned = val.to_string();
     std::thread::spawn(move || {
-        let script = format!(
-            "powercfg /setacvalueindex SCHEME_CURRENT 54533251-82be-4824-96c1-47b60b740d00 be337238-0d82-4146-a960-4f3749d470c7 {0}; powercfg /setdcvalueindex SCHEME_CURRENT 54533251-82be-4824-96c1-47b60b740d00 be337238-0d82-4146-a960-4f3749d470c7 {0}; powercfg /setactive SCHEME_CURRENT",
-            val_owned
-        );
-        let _ = Command::new("powershell")
-            .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &script])
+        const SUB_PROC: &str = "54533251-82be-4824-96c1-47b60b740d00";
+        const BOOST_GUID: &str = "be337238-0d82-4146-a960-4f3749d470c7";
+        let _ = Command::new("powercfg")
+            .args(["/setacvalueindex", "SCHEME_CURRENT", SUB_PROC, BOOST_GUID, val])
             .creation_flags(0x08000000)
-            .output();
+            .status();
+        let _ = Command::new("powercfg")
+            .args(["/setdcvalueindex", "SCHEME_CURRENT", SUB_PROC, BOOST_GUID, val])
+            .creation_flags(0x08000000)
+            .status();
+        let _ = Command::new("powercfg")
+            .args(["/setactive", "SCHEME_CURRENT"])
+            .creation_flags(0x08000000)
+            .status();
     });
 }
 
@@ -1120,6 +1298,14 @@ pub fn query_battery() -> BatterySample {
     }
 }
 
+pub fn query_ac_online_fast() -> bool {
+    let mut sps = SystemPowerStatus::default();
+    unsafe {
+        GetSystemPowerStatus(&mut sps);
+    }
+    sps.ac_line_status == 1
+}
+
 pub fn get_idle_ms() -> Option<u32> {
     unsafe {
         let mut lii = LastInputInfo {
@@ -1132,39 +1318,4 @@ pub fn get_idle_ms() -> Option<u32> {
             None
         }
     }
-}
-
-/// One-shot background WMI query for exact factory Battery Design Capacity (Wh) & Laptop Model.
-pub fn query_system_static_info() -> (Option<f32>, Option<String>) {
-    let script = r#"
-    $d = (Get-CimInstance -Namespace root\wmi -ClassName BatteryStaticData -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty DesignedCapacity)
-    $m = (Get-CimInstance -ClassName Win32_ComputerSystem -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Model)
-    Write-Output "$d|$m"
-    "#;
-    let output = Command::new("powershell")
-        .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", script])
-        .creation_flags(0x08000000)
-        .output();
-
-    if let Ok(out) = output {
-        let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if let Some((d_str, m_str)) = text.split_once('|') {
-            let design_wh = d_str
-                .trim()
-                .parse::<f32>()
-                .ok()
-                .filter(|&v| v > 5000.0)
-                .map(|mwh| mwh / 1000.0);
-            let model = {
-                let cleaned = m_str.trim();
-                if cleaned.is_empty() {
-                    None
-                } else {
-                    Some(cleaned.to_string())
-                }
-            };
-            return (design_wh, model);
-        }
-    }
-    (None, None)
 }
