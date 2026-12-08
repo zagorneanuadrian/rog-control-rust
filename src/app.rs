@@ -14,10 +14,11 @@ use crate::theme::{
 };
 use crate::win32::{
     self, apply_topmost_state, get_display_refresh_rates, get_idle_ms, get_main_hwnd,
-    hide_main_window_to_tray, kill_only_armoury_crate_bloatware, query_battery, query_memory,
-    query_system_static_info, request_ui_paint, set_cpu_turbo_boost, set_display_refresh_rate,
-    show_screen_osd_popup, spawn_system_tray_and_osd_thread, CpuUsageSampler, HOTKEY_EVENT,
-    PIN_ALWAYS_ON_TOP, SHOW_OSD_ENABLED, TRAY_ACTION, WINDOW_HIDDEN,
+    get_windows_dynamic_lighting, hide_main_window_to_tray, kill_only_armoury_crate_bloatware,
+    query_battery, query_memory, query_system_static_info, request_ui_paint, set_cpu_turbo_boost,
+    set_display_refresh_rate, set_windows_dynamic_lighting, show_screen_osd_popup,
+    spawn_system_tray_and_osd_thread, CpuUsageSampler, HOTKEY_EVENT, PIN_ALWAYS_ON_TOP,
+    SHOW_OSD_ENABLED, TRAY_ACTION, WINDOW_HIDDEN,
 };
 use eframe::egui;
 use std::collections::VecDeque;
@@ -101,6 +102,7 @@ pub struct RogApp {
     panel_overdrive_supported: bool,
     panel_overdrive_enabled: bool,
     cpu_ppt_supported: bool,
+    win_dynamic_lighting_on: bool,
     mini_hud_mode: bool,
 }
 
@@ -211,7 +213,7 @@ impl RogApp {
         let shared = Arc::new(Mutex::new(SharedState {
             gpu_eco,
             gpu_switching: false,
-            status_msg: "ROG Control v7.1 Ready  |  Fn+F2/F3 Kbd  •  Fn+F4 Aura  •  Fn+F5 Profile"
+            status_msg: "ROG Control v7.2 Ready  |  Live Keyboard Sync  •  BIOS Boot Sound"
                 .into(),
             stats: HardwareStats {
                 cpu_history: VecDeque::from(vec![45.0; 60]),
@@ -241,6 +243,7 @@ impl RogApp {
             aura_speed: settings.aura_speed,
             rgb_color: settings.rgb_color,
             rgb_color2: settings.rgb_color2,
+            kbd_zone_enabled: settings.kbd_zone_enabled,
             lightbar_enabled: settings.lightbar_enabled,
             aura_boot_sleep: settings.aura_boot_sleep,
             perf_mode,
@@ -248,6 +251,7 @@ impl RogApp {
             last_hid_code: 0,
             connected_ifaces: 0,
             detected_pid: 0,
+            hw_backlight_type: "Detecting...".into(),
             hid_status: "Initializing HID...".into(),
             status_msg: String::new(),
             dirty_settings: false,
@@ -267,6 +271,7 @@ impl RogApp {
             settings.rgb_color,
             settings.rgb_color2,
             settings.kbd_level,
+            settings.kbd_zone_enabled,
             settings.lightbar_enabled,
             settings.aura_boot_sleep,
             Arc::clone(&hid_shared),
@@ -555,6 +560,7 @@ impl RogApp {
             panel_overdrive_supported,
             panel_overdrive_enabled,
             cpu_ppt_supported,
+            win_dynamic_lighting_on: get_windows_dynamic_lighting(),
             mini_hud_mode: false,
         }
     }
@@ -584,10 +590,26 @@ impl RogApp {
         show_screen_osd_popup(&format!("Profile: {}", name));
     }
 
-    fn send_current_aura(&mut self, wake_if_off: bool) {
-        if wake_if_off && self.settings.kbd_level == 0 {
-            self.settings.kbd_level = 2;
+    fn send_brightness_only(&mut self, lvl: u8) {
+        let lvl = lvl.min(3);
+        self.settings.kbd_level = lvl;
+        if let Ok(mut hs) = self.hid_shared.lock() {
+            hs.kbd_level = lvl;
         }
+        if let Ok(mut s) = self.shared.lock() {
+            s.kbd_turned_off_by_idle = false;
+        }
+        self.settings.save();
+        let _ = self.hid_tx.send(HidCommand::SetBrightness(lvl));
+    }
+
+    fn send_current_aura(&mut self, wake_if_off: bool) {
+        let wake_brightness = if wake_if_off && self.settings.kbd_level == 0 {
+            self.settings.kbd_level = 2;
+            Some(2)
+        } else {
+            None
+        };
         let lvl = self.settings.kbd_level;
         let mode = self.settings.aura_mode.min(AURA_MODE_COUNT - 1);
         let speed = self.settings.aura_speed;
@@ -609,7 +631,7 @@ impl RogApp {
         self.last_rgb_send = Instant::now();
         self.settings.save();
 
-        if lvl == 0 {
+        if lvl == 0 && wake_brightness.is_none() {
             let _ = self.hid_tx.send(HidCommand::SetBrightness(0));
         } else {
             let _ = self.hid_tx.send(HidCommand::SetAura {
@@ -621,27 +643,30 @@ impl RogApp {
                 g2,
                 b2,
                 speed,
-                brightness: lvl,
+                wake_brightness,
             });
         }
     }
 
     fn send_aura_power(&mut self) {
+        let kz = self.settings.kbd_zone_enabled;
         let lb = self.settings.lightbar_enabled;
         let bs = self.settings.aura_boot_sleep;
         if let Ok(mut hs) = self.hid_shared.lock() {
+            hs.kbd_zone_enabled = kz;
             hs.lightbar_enabled = lb;
             hs.aura_boot_sleep = bs;
         }
         self.settings.save();
         let _ = self.hid_tx.send(HidCommand::SetAuraPower {
-            kbd_awake: true,
+            kbd_awake: kz,
             lightbar_awake: lb,
             boot_sleep: bs,
         });
         if let Ok(mut s) = self.shared.lock() {
             s.status_msg = format!(
-                "Aura Power updated: Lightbar {}, Boot/Sleep {}.",
+                "Lighting Zones: Keyboard {}, Lightbar {}, Boot/Sleep {}.",
+                if kz { "ON" } else { "OFF" },
                 if lb { "ON" } else { "OFF" },
                 if bs { "ON" } else { "OFF" }
             );
@@ -777,6 +802,7 @@ impl RogApp {
                 self.settings.kbd_level = hs.kbd_level;
                 self.settings.aura_mode = hs.aura_mode;
                 self.settings.perf_mode = hs.perf_mode;
+                self.settings.kbd_zone_enabled = hs.kbd_zone_enabled;
                 need_save = true;
                 if !hs.status_msg.is_empty() {
                     if let Ok(mut s) = self.shared.lock() {
@@ -1143,8 +1169,7 @@ impl RogApp {
                                         s.current_hz = hz;
                                     }
                                 }
-                                self.settings.kbd_level = 0;
-                                self.send_current_aura(false);
+                                self.send_brightness_only(0);
                                 show_screen_osd_popup("Super Eco Preset Applied");
                             }
                         });
@@ -1388,8 +1413,7 @@ impl RogApp {
                         )
                         .clicked()
                     {
-                        self.settings.kbd_level = lvl;
-                        self.send_current_aura(false);
+                        self.send_brightness_only(lvl);
                         show_screen_osd_popup(&format!(
                             "Keyboard Brightness: {}",
                             kbd_level_name(lvl)
@@ -2134,7 +2158,7 @@ impl RogApp {
     fn render_lighting(&mut self, ui: &mut egui::Ui, pal: &ThemePalette, hid_status: &str) {
         // 1. BRIGHTNESS & AURA EFFECT MODES (All 5 real PID_1866 modes!)
         draw_card(ui, pal, |ui| {
-            let ok_col = if hid_status.starts_with("Connected") {
+            let ok_col = if !hid_status.starts_with("Disconnected") && !hid_status.starts_with("HID ") {
                 pal.ok
             } else {
                 pal.warn
@@ -2147,7 +2171,30 @@ impl RogApp {
             );
             ui.add_space(6.0);
 
-            ui.label(egui::RichText::new("Brightness (Fn+F2 / Fn+F3)").size(11.3).color(pal.text_sub));
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new("Live Brightness (Synced with Fn+F2 / Fn+F3)")
+                        .size(11.3)
+                        .color(pal.text_sub),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .small_button("Wake / Reset Lights")
+                        .on_hover_text(
+                            "Re-enables Top Keyboard + Lightbar power zones and refreshes Aura controller",
+                        )
+                        .clicked()
+                    {
+                        self.settings.kbd_zone_enabled = true;
+                        if self.settings.kbd_level == 0 {
+                            self.settings.kbd_level = 3;
+                        }
+                        self.settings.save();
+                        let _ = self.hid_tx.send(HidCommand::WakeAndReset);
+                        show_screen_osd_popup("Keyboard Lights Restored");
+                    }
+                });
+            });
             ui.add_space(3.0);
             let bw4 = (ui.available_width() - 21.0) / 4.0;
             ui.horizontal(|ui| {
@@ -2172,8 +2219,7 @@ impl RogApp {
                     .min_size(egui::vec2(bw4, 28.0));
 
                     if ui.add(btn).clicked() {
-                        self.settings.kbd_level = lvl;
-                        self.send_current_aura(false);
+                        self.send_brightness_only(lvl);
                         show_screen_osd_popup(&format!("Keyboard Brightness: {}", name));
                     }
                 }
@@ -2273,7 +2319,7 @@ impl RogApp {
 
             if (self.settings.rgb_color != self.last_rgb_color
                 || self.settings.rgb_color2 != self.last_rgb_color2)
-                && self.last_rgb_send.elapsed() >= Duration::from_millis(65)
+                && self.last_rgb_send.elapsed() >= Duration::from_millis(120)
             {
                 self.send_current_aura(true);
             }
@@ -2335,13 +2381,27 @@ impl RogApp {
 
         ui.add_space(7.0);
 
-        // 3. LIGHTBAR, BOOT/SLEEP ZONES & IDLE AUTO-OFF (ROG Strix G513IM Zones!)
+        // 3. LIGHTING ZONES, WINDOWS DYNAMIC LIGHTING & IDLE AUTO-OFF
         draw_card(ui, pal, |ui| {
             section_header(ui, "Lighting Zones & Power Saving", None, pal);
             ui.add_space(5.0);
 
             ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("Chassis Lightbar (ROG Strix Underglow)").size(11.8).strong());
+                ui.label(egui::RichText::new("Top Keyboard Backlight (Awake)").size(11.8).strong());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if toggle_switch(ui, &mut self.settings.kbd_zone_enabled, true, pal) {
+                        self.send_aura_power();
+                    }
+                });
+            });
+
+            ui.add_space(3.0);
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new("Chassis Lightbar (ROG Strix Underglow)")
+                        .size(11.8)
+                        .strong(),
+                );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if toggle_switch(ui, &mut self.settings.lightbar_enabled, true, pal) {
                         self.send_aura_power();
@@ -2351,10 +2411,44 @@ impl RogApp {
 
             ui.add_space(3.0);
             ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("Boot & Sleep Lighting Animation").size(11.8).strong());
+                ui.label(
+                    egui::RichText::new("Boot & Sleep Lighting Animation")
+                        .size(11.8)
+                        .strong(),
+                );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if toggle_switch(ui, &mut self.settings.aura_boot_sleep, true, pal) {
                         self.send_aura_power();
+                    }
+                });
+            });
+
+            ui.add_space(3.0);
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new("Windows 11 Dynamic Lighting")
+                        .size(11.8)
+                        .strong(),
+                );
+                if self.win_dynamic_lighting_on {
+                    badge_pill(ui, "Can conflict with Aura", pal.warn, pal);
+                } else {
+                    badge_pill(ui, "Off (Recommended)", pal.ok, pal);
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let mut dl = self.win_dynamic_lighting_on;
+                    if toggle_switch(ui, &mut dl, true, pal) {
+                        if set_windows_dynamic_lighting(dl) {
+                            self.win_dynamic_lighting_on = dl;
+                            if !dl {
+                                let _ = self.hid_tx.send(HidCommand::WakeAndReset);
+                            }
+                            show_screen_osd_popup(if dl {
+                                "Win Dynamic Lighting: ON"
+                            } else {
+                                "Win Dynamic Lighting: OFF"
+                            });
+                        }
                     }
                 });
             });
@@ -2820,7 +2914,7 @@ impl eframe::App for RogApp {
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.label(
-                            egui::RichText::new("v7.1")
+                            egui::RichText::new("v7.2")
                                 .size(11.0)
                                 .strong()
                                 .color(pal.accent),
@@ -2878,6 +2972,8 @@ impl eframe::App for RogApp {
                             self.page = pg;
                             if pg == ViewPage::Settings {
                                 self.refresh_bios_toggles();
+                            } else if pg == ViewPage::Lighting {
+                                self.win_dynamic_lighting_on = get_windows_dynamic_lighting();
                             }
                         }
                     }

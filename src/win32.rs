@@ -346,6 +346,144 @@ extern "system" {
     fn Shell_NotifyIconW(dwMessage: u32, lpData: *const NotifyIconDataW) -> i32;
 }
 
+#[link(name = "advapi32")]
+extern "system" {
+    fn RegOpenKeyExW(
+        hKey: usize,
+        lpSubKey: *const u16,
+        ulOptions: u32,
+        samDesired: u32,
+        phkResult: *mut usize,
+    ) -> i32;
+    fn RegQueryValueExW(
+        hKey: usize,
+        lpValueName: *const u16,
+        lpReserved: *mut u32,
+        lpType: *mut u32,
+        lpData: *mut u8,
+        lpcbData: *mut u32,
+    ) -> i32;
+    fn RegSetValueExW(
+        hKey: usize,
+        lpValueName: *const u16,
+        Reserved: u32,
+        dwType: u32,
+        lpData: *const u8,
+        cbData: u32,
+    ) -> i32;
+    fn RegCloseKey(hKey: usize) -> i32;
+}
+
+const HKEY_CURRENT_USER: usize = 0x8000_0001;
+const HKEY_LOCAL_MACHINE: usize = 0x8000_0002;
+const KEY_READ: u32 = 0x20019;
+const KEY_WRITE: u32 = 0x20006;
+const REG_DWORD: u32 = 4;
+
+fn reg_read_dword(root: usize, subkey: &str, value_name: &str) -> Option<u32> {
+    let mut hkey: usize = 0;
+    let sub_w = to_wide(subkey);
+    let val_w = to_wide(value_name);
+    unsafe {
+        if RegOpenKeyExW(root, sub_w.as_ptr(), 0, KEY_READ, &mut hkey) != 0 {
+            return None;
+        }
+        let mut data: u32 = 0;
+        let mut data_len: u32 = 4;
+        let mut reg_type: u32 = 0;
+        let res = RegQueryValueExW(
+            hkey,
+            val_w.as_ptr(),
+            std::ptr::null_mut(),
+            &mut reg_type,
+            &mut data as *mut u32 as *mut u8,
+            &mut data_len,
+        );
+        RegCloseKey(hkey);
+        if res == 0 && reg_type == REG_DWORD {
+            Some(data)
+        } else {
+            None
+        }
+    }
+}
+
+fn reg_write_dword(root: usize, subkey: &str, value_name: &str, value: u32) -> bool {
+    let mut hkey: usize = 0;
+    let sub_w = to_wide(subkey);
+    let val_w = to_wide(value_name);
+    unsafe {
+        if RegOpenKeyExW(root, sub_w.as_ptr(), 0, KEY_WRITE, &mut hkey) != 0 {
+            return false;
+        }
+        let res = RegSetValueExW(
+            hkey,
+            val_w.as_ptr(),
+            0,
+            REG_DWORD,
+            &value as *const u32 as *const u8,
+            4,
+        );
+        RegCloseKey(hkey);
+        res == 0
+    }
+}
+
+const ASUS_KBD_REG_PATH: &str =
+    r"SOFTWARE\ASUS\ASUS System Control Interface\AsusOptimization\ASUS Keyboard Hotkeys";
+
+/// Read real-time keyboard backlight brightness level (0..=3) tracked by ASUSOptimization.
+pub fn read_asus_kbd_level() -> Option<u8> {
+    if let Some(raw) = reg_read_dword(HKEY_LOCAL_MACHINE, ASUS_KBD_REG_PATH, "KeybdLightLevel") {
+        return Some((raw & 0x03) as u8);
+    }
+    if let Some(raw) = reg_read_dword(HKEY_LOCAL_MACHINE, ASUS_KBD_REG_PATH, "HidKeybdLightLevel") {
+        return Some((raw & 0x03) as u8);
+    }
+    None
+}
+
+/// Sync our chosen keyboard brightness level (0..=3) back into ASUSOptimization registry
+/// so ASUSOptimization stays in lockstep and never fights or reverts our brightness.
+pub fn sync_asus_kbd_level(level: u8) {
+    let lvl = (level.min(3)) as u32;
+    let base = reg_read_dword(HKEY_LOCAL_MACHINE, ASUS_KBD_REG_PATH, "KeybdLightLevel")
+        .unwrap_or(0x0020_0080);
+    let updated = (base & !0x03) | lvl;
+    let _ = reg_write_dword(HKEY_LOCAL_MACHINE, ASUS_KBD_REG_PATH, "KeybdLightLevel", updated);
+
+    let hid_base = reg_read_dword(HKEY_LOCAL_MACHINE, ASUS_KBD_REG_PATH, "HidKeybdLightLevel")
+        .unwrap_or(0x0000_0080);
+    let hid_updated = (hid_base & !0x03) | lvl;
+    let _ = reg_write_dword(
+        HKEY_LOCAL_MACHINE,
+        ASUS_KBD_REG_PATH,
+        "HidKeybdLightLevel",
+        hid_updated,
+    );
+}
+
+/// Read Windows 11 Dynamic Lighting state (if enabled, Windows can override ASUS Aura colors).
+pub fn get_windows_dynamic_lighting() -> bool {
+    reg_read_dword(
+        HKEY_CURRENT_USER,
+        r"Software\Microsoft\Lighting",
+        "AmbientLightingEnabled",
+    )
+    .map(|v| v != 0)
+    .unwrap_or(false)
+}
+
+/// Enable or disable Windows 11 Dynamic Lighting so ASUS Aura has clean exclusive control.
+pub fn set_windows_dynamic_lighting(enabled: bool) -> bool {
+    reg_write_dword(
+        HKEY_CURRENT_USER,
+        r"Software\Microsoft\Lighting",
+        "AmbientLightingEnabled",
+        if enabled { 1 } else { 0 },
+    )
+}
+
 pub fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
@@ -776,7 +914,7 @@ pub fn spawn_system_tray_and_osd_thread() {
         nid.u_callback_message = 0x0400 + 1;
         nid.h_icon = h_icon;
 
-        let tip = to_wide("ROG Control Center v7.1 (Ctrl+Shift+F12)");
+        let tip = to_wide("ROG Control Center v7.2 (Ctrl+Shift+F12)");
         for (i, &c) in tip.iter().take(127).enumerate() {
             nid.sz_tip[i] = c;
         }

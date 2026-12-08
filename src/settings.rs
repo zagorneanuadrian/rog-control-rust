@@ -14,6 +14,7 @@ pub struct AppSettings {
     pub rgb_color2: [u8; 3],
     pub aura_mode: u8, // 0=Static, 1=Breathing, 2=Color Cycle, 3=Rainbow, 4=Strobe
     pub aura_speed: u8,
+    pub kbd_zone_enabled: bool,
     pub lightbar_enabled: bool,
     pub aura_boot_sleep: bool,
     pub cpu_boost: u8,
@@ -42,6 +43,7 @@ impl Default for AppSettings {
             rgb_color2: [0, 0, 0],
             aura_mode: 0,
             aura_speed: 1,
+            kbd_zone_enabled: true,
             lightbar_enabled: true,
             aura_boot_sleep: false,
             cpu_boost: 2,
@@ -66,7 +68,7 @@ impl AppSettings {
         let cpu_s: Vec<String> = self.cpu_curve.iter().map(|v| v.to_string()).collect();
         let gpu_s: Vec<String> = self.gpu_curve.iter().map(|v| v.to_string()).collect();
         let content = format!(
-            "ui_theme={}\nperf_mode={}\nbattery_limit={}\nkbd_level={}\nrgb={},{},{}\nrgb2={},{},{}\naura_mode={}\naura_speed={}\nlightbar_enabled={}\naura_boot_sleep={}\ncpu_boost={}\nppt_enabled={}\nppt_spl_w={}\nppt_sppt_w={}\ncpu_curve={}\ngpu_curve={}\nauto_power_switch={}\nauto_kill_ac={}\nshow_osd={}\nidle_kbd_off_mins={}\nalways_on_top={}\nboot_sound={}\npanel_overdrive={}\n",
+            "ui_theme={}\nperf_mode={}\nbattery_limit={}\nkbd_level={}\nrgb={},{},{}\nrgb2={},{},{}\naura_mode={}\naura_speed={}\nkbd_zone_enabled={}\nlightbar_enabled={}\naura_boot_sleep={}\ncpu_boost={}\nppt_enabled={}\nppt_spl_w={}\nppt_sppt_w={}\ncpu_curve={}\ngpu_curve={}\nauto_power_switch={}\nauto_kill_ac={}\nshow_osd={}\nidle_kbd_off_mins={}\nalways_on_top={}\nboot_sound={}\npanel_overdrive={}\n",
             self.ui_theme,
             self.perf_mode.min(2),
             self.battery_limit.clamp(40, 100),
@@ -79,6 +81,7 @@ impl AppSettings {
             self.rgb_color2[2],
             self.aura_mode.min(4),
             self.aura_speed.min(2),
+            self.kbd_zone_enabled,
             self.lightbar_enabled,
             self.aura_boot_sleep,
             self.cpu_boost.min(2),
@@ -131,6 +134,7 @@ impl AppSettings {
                         }
                         "aura_mode" => s.aura_mode = v.parse::<u8>().unwrap_or(0).min(4),
                         "aura_speed" => s.aura_speed = v.parse::<u8>().unwrap_or(1).min(2),
+                        "kbd_zone_enabled" => s.kbd_zone_enabled = v == "true",
                         "lightbar_enabled" => s.lightbar_enabled = v == "true",
                         "aura_boot_sleep" => s.aura_boot_sleep = v == "true",
                         "cpu_boost" => s.cpu_boost = v.parse::<u8>().unwrap_or(2).min(2),
