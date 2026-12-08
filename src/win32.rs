@@ -776,7 +776,7 @@ pub fn spawn_system_tray_and_osd_thread() {
         nid.u_callback_message = 0x0400 + 1;
         nid.h_icon = h_icon;
 
-        let tip = to_wide("ROG Control Center v7.0 (Ctrl+Shift+F12)");
+        let tip = to_wide("ROG Control Center v7.1 (Ctrl+Shift+F12)");
         for (i, &c) in tip.iter().take(127).enumerate() {
             nid.sz_tip[i] = c;
         }
@@ -797,12 +797,12 @@ pub fn kill_only_armoury_crate_bloatware() {
         Set-Service -Name 'AsusOptimization' -StartupType Automatic -ErrorAction SilentlyContinue
         Start-Service -Name 'AsusOptimization' -ErrorAction SilentlyContinue
 
-        $svcs = @('ArmouryCrateService','ArmouryCrateControlInterface','ArmouryCrateKeyControl','AsusAppService','ASUSROGLSLService','LightingService')
+        $svcs = @('ArmouryCrateService','ArmouryCrateControlInterface','ArmouryCrateKeyControl','AsusAppService','ASUSROGLSLService','LightingService','ROG Live Service')
         foreach ($s in $svcs) {
             Stop-Service -Name $s -Force -ErrorAction SilentlyContinue
             Set-Service -Name $s -StartupType Disabled -ErrorAction SilentlyContinue
         }
-        $procs = @('ArmouryCrate','ArmouryCrate.Service','ArmouryCrate.UserSessionHelper','ArmourySocketServer','LightingService','AuraWallpaperService','NoiseCancelingEngine')
+        $procs = @('ArmouryCrate','ArmouryCrate.Service','ArmouryCrate.UserSessionHelper','ArmourySocketServer','LightingService','AuraWallpaperService','NoiseCancelingEngine','ROGLiveService')
         foreach ($p in $procs) {
             Stop-Process -Name $p -Force -ErrorAction SilentlyContinue
         }

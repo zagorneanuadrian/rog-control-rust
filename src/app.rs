@@ -3,7 +3,8 @@ use crate::acpi::{
     DEV_GPU_ECO, DEV_GPU_FAN_CURVE, DEV_GPU_FAN_RPM, DEV_GPU_TEMP, DEV_PERF_MODE,
 };
 use crate::hid::{
-    aura_mode_name, kbd_level_name, spawn_hid_listener, HidCommand, HidSharedView, COLOR_PRESETS,
+    aura_mode_name, kbd_level_name, spawn_hid_listener, HidCommand, HidSharedView,
+    AURA_MODE_COUNT, COLOR_PRESETS,
 };
 use crate::nvml::NvmlReader;
 use crate::settings::{AppSettings, WAKEUP_SIGNAL_PATH};
@@ -70,7 +71,6 @@ struct SharedState {
     manual_cpu_pct: u8,
     manual_gpu_pct: u8,
     thermal_override_active: bool,
-    // Background automation shared config
     auto_power_switch: bool,
     idle_kbd_off_mins: u32,
     trip_mode_100: bool,
@@ -93,14 +93,15 @@ pub struct RogApp {
     settings: AppSettings,
     applied_theme_id: Option<u8>,
     last_rgb_color: [u8; 3],
+    last_rgb_color2: [u8; 3],
     last_rgb_send: Instant,
-    // BIOS feature states
+    // BIOS & hardware feature capabilities
     boot_sound_supported: bool,
     boot_sound_enabled: bool,
     panel_overdrive_supported: bool,
     panel_overdrive_enabled: bool,
+    cpu_ppt_supported: bool,
     mini_hud_mode: bool,
-    preview_mode: bool,
 }
 
 fn switch_gpu_in_background(
@@ -123,7 +124,7 @@ fn switch_gpu_in_background(
 
     std::thread::spawn(move || {
         // Deterministically release our own NVML handle BEFORE disabling the dGPU
-        // so rog-control itself never triggers "GPU Busy".
+        // so rog-control itself never causes "GPU Busy".
         if target_eco == 1 {
             if let Ok(mut guard) = nvml.lock() {
                 *guard = None;
@@ -162,63 +163,47 @@ fn switch_gpu_in_background(
 }
 
 impl RogApp {
-    pub fn new(start_hidden: bool, preview_mode: bool) -> Self {
-        if !preview_mode {
-            spawn_system_tray_and_osd_thread();
-        }
+    pub fn new(start_hidden: bool) -> Self {
+        spawn_system_tray_and_osd_thread();
 
         let mut settings = AppSettings::load();
-        SHOW_OSD_ENABLED.store(settings.show_osd && !preview_mode, Ordering::SeqCst);
-        PIN_ALWAYS_ON_TOP.store(settings.always_on_top && !preview_mode, Ordering::SeqCst);
+        SHOW_OSD_ENABLED.store(settings.show_osd, Ordering::SeqCst);
+        PIN_ALWAYS_ON_TOP.store(settings.always_on_top, Ordering::SeqCst);
 
-        if !preview_mode && settings.auto_kill_ac {
+        if settings.auto_kill_ac {
             kill_only_armoury_crate_bloatware();
         }
 
-        // Apply saved charge limit and validate hardware modes cleanly
-        let gpu_eco = if preview_mode {
-            0
-        } else {
-            let _ = acpi::acpi_set(DEV_BATTERY_LIMIT, settings.battery_limit);
-            acpi::get_gpu_eco().unwrap_or(0)
-        };
+        let _ = acpi::acpi_set(DEV_BATTERY_LIMIT, settings.battery_limit);
+        let gpu_eco = acpi::get_gpu_eco().unwrap_or(0);
 
-        // Strictly validate BIOS perf mode to {0, 1, 2}; fallback to saved setting if BIOS returns non-mode status
-        let perf_mode = if preview_mode {
-            settings.perf_mode.min(2)
-        } else {
-            let pm = match acpi::get_perf_mode() {
-                Some(hw_mode) => hw_mode,
-                None => settings.perf_mode.min(2),
-            };
-            let _ = acpi::acpi_set(DEV_PERF_MODE, pm);
-            pm
+        let perf_mode = match acpi::get_perf_mode() {
+            Some(hw_mode) => hw_mode,
+            None => settings.perf_mode.min(2),
         };
         settings.perf_mode = perf_mode;
+        let _ = acpi::acpi_set(DEV_PERF_MODE, perf_mode);
 
-        // Read BIOS Boot Sound (0x00130022) & Panel Overdrive (0x00050019) live from ACPI
-        let (boot_sound_supported, boot_sound_enabled) = if preview_mode {
-            (true, settings.boot_sound)
-        } else {
-            match acpi::get_boot_sound() {
-                Some(v) => {
-                    settings.boot_sound = v;
-                    (true, v)
-                }
-                None => (false, settings.boot_sound),
+        let cpu_ppt_supported = acpi::supports_cpu_ppt();
+        if cpu_ppt_supported && settings.ppt_enabled {
+            let _ = acpi::set_cpu_ppt(settings.ppt_spl_w, settings.ppt_sppt_w);
+        }
+
+        let (boot_sound_supported, boot_sound_enabled) = match acpi::get_boot_sound() {
+            Some(v) => {
+                settings.boot_sound = v;
+                (true, v)
             }
+            None => (false, settings.boot_sound),
         };
 
-        let (panel_overdrive_supported, panel_overdrive_enabled) = if preview_mode {
-            (true, settings.panel_overdrive)
-        } else {
-            match acpi::get_panel_overdrive() {
-                Some(v) => {
-                    settings.panel_overdrive = v;
-                    (true, v)
-                }
-                None => (false, settings.panel_overdrive),
+        let (panel_overdrive_supported, panel_overdrive_enabled) = match acpi::get_panel_overdrive()
+        {
+            Some(v) => {
+                settings.panel_overdrive = v;
+                (true, v)
             }
+            None => (false, settings.panel_overdrive),
         };
 
         let (current_hz, max_hz) = get_display_refresh_rates();
@@ -226,12 +211,8 @@ impl RogApp {
         let shared = Arc::new(Mutex::new(SharedState {
             gpu_eco,
             gpu_switching: false,
-            status_msg: if preview_mode {
-                "UI Preview Mode (non-admin)  |  Run Install-ROG-v7.bat to activate full BIOS/ACPI control"
-                    .into()
-            } else {
-                "ROG Control v7.0 Ready  |  Fn+F2/F3 Kbd  •  Fn+F4 Aura  •  Fn+F5 Profile".into()
-            },
+            status_msg: "ROG Control v7.1 Ready  |  Fn+F2/F3 Kbd  •  Fn+F4 Aura  •  Fn+F5 Profile"
+                .into(),
             stats: HardwareStats {
                 cpu_history: VecDeque::from(vec![45.0; 60]),
                 gpu_history: VecDeque::from(vec![40.0; 60]),
@@ -259,9 +240,15 @@ impl RogApp {
             aura_mode: settings.aura_mode,
             aura_speed: settings.aura_speed,
             rgb_color: settings.rgb_color,
+            rgb_color2: settings.rgb_color2,
+            lightbar_enabled: settings.lightbar_enabled,
+            aura_boot_sleep: settings.aura_boot_sleep,
             perf_mode,
             fan_mode: 0,
             last_hid_code: 0,
+            connected_ifaces: 0,
+            detected_pid: 0,
+            hid_status: "Initializing HID...".into(),
             status_msg: String::new(),
             dirty_settings: false,
         }));
@@ -272,20 +259,18 @@ impl RogApp {
             None
         }));
 
-        let hid_tx = if preview_mode {
-            let (tx, _rx) = std::sync::mpsc::channel();
-            tx
-        } else {
-            spawn_hid_listener(
-                start_hidden,
-                WAKEUP_SIGNAL_PATH,
-                settings.aura_mode,
-                settings.aura_speed,
-                settings.rgb_color,
-                settings.kbd_level,
-                Arc::clone(&hid_shared),
-            )
-        };
+        let hid_tx = spawn_hid_listener(
+            start_hidden,
+            WAKEUP_SIGNAL_PATH,
+            settings.aura_mode,
+            settings.aura_speed,
+            settings.rgb_color,
+            settings.rgb_color2,
+            settings.kbd_level,
+            settings.lightbar_enabled,
+            settings.aura_boot_sleep,
+            Arc::clone(&hid_shared),
+        );
 
         // One-shot static hardware info thread (real WMI Battery Design Capacity & Laptop Model)
         {
@@ -304,7 +289,6 @@ impl RogApp {
         }
 
         // THREAD 1: Hardware Telemetry, Thermal Safety Hysteresis & Background Automation
-        // Runs continuously even when window is minimized to tray!
         {
             let shared_bg = Arc::clone(&shared);
             let hid_shared_bg = Arc::clone(&hid_shared);
@@ -370,34 +354,8 @@ impl RogApp {
                         )
                     };
 
-                    // Thermal safety with hysteresis (trigger >= 78°C, release <= 72°C)
-                    if fan_mode == 1 {
-                        if cpu_temp >= 78 || gpu_temp_acpi >= 78 {
-                            let safe_c = man_cpu.max(85);
-                            let safe_g = man_gpu.max(85);
-                            let _ =
-                                acpi::acpi_set_fan_curve(DEV_CPU_FAN_CURVE, &CURVE_TEMPS, &[safe_c; 8]);
-                            let _ =
-                                acpi::acpi_set_fan_curve(DEV_GPU_FAN_CURVE, &CURVE_TEMPS, &[safe_g; 8]);
-                            thermal_override = true;
-                        } else if thermal_override && cpu_temp <= 72 && gpu_temp_acpi <= 72 {
-                            let _ = acpi::acpi_set_fan_curve(
-                                DEV_CPU_FAN_CURVE,
-                                &CURVE_TEMPS,
-                                &[man_cpu; 8],
-                            );
-                            let _ = acpi::acpi_set_fan_curve(
-                                DEV_GPU_FAN_CURVE,
-                                &CURVE_TEMPS,
-                                &[man_gpu; 8],
-                            );
-                            thermal_override = false;
-                        }
-                    } else {
-                        thermal_override = false;
-                    }
-
-                    // NVML telemetry with lazy recovery after Eco -> Standard switch
+                    // Query NVML FIRST so final_gpu_temp is accurate for G513IM thermal protection
+                    // (on ROG Strix G513IM, ACPI DEV_GPU_TEMP 0x00120097 returns 0).
                     let mut final_gpu_temp = gpu_temp_acpi;
                     let mut gpu_power_w = 0.0f32;
                     let mut gpu_util_pct = 0u32;
@@ -419,12 +377,44 @@ impl RogApp {
                                     gpu_power_w = sample.power_w;
                                     gpu_util_pct = sample.util_pct;
                                 } else {
-                                    // Stale handle (e.g. after sleep/GPU reset): drop and retry later
                                     *guard = None;
                                     last_nvml_retry = Instant::now();
                                 }
                             }
                         }
+                    }
+
+                    // Thermal safety with hysteresis (trigger >= 78°C, release <= 72°C)
+                    if fan_mode == 1 {
+                        if cpu_temp >= 78 || final_gpu_temp >= 78 {
+                            let safe_c = man_cpu.max(85);
+                            let safe_g = man_gpu.max(85);
+                            let _ = acpi::acpi_set_fan_curve(
+                                DEV_CPU_FAN_CURVE,
+                                &CURVE_TEMPS,
+                                &[safe_c; 8],
+                            );
+                            let _ = acpi::acpi_set_fan_curve(
+                                DEV_GPU_FAN_CURVE,
+                                &CURVE_TEMPS,
+                                &[safe_g; 8],
+                            );
+                            thermal_override = true;
+                        } else if thermal_override && cpu_temp <= 72 && final_gpu_temp <= 72 {
+                            let _ = acpi::acpi_set_fan_curve(
+                                DEV_CPU_FAN_CURVE,
+                                &CURVE_TEMPS,
+                                &[man_cpu; 8],
+                            );
+                            let _ = acpi::acpi_set_fan_curve(
+                                DEV_GPU_FAN_CURVE,
+                                &CURVE_TEMPS,
+                                &[man_gpu; 8],
+                            );
+                            thermal_override = false;
+                        }
+                    } else {
+                        thermal_override = false;
                     }
 
                     // Background AC / Battery auto-switch & Trip Mode auto-restore
@@ -482,7 +472,7 @@ impl RogApp {
                     }
                     last_ac_state = Some(batt.ac_online);
 
-                    // Background Idle Keyboard Backlight Auto-Off (works when hidden in tray!)
+                    // Background Idle Keyboard Backlight Auto-Off (works even when hidden in tray!)
                     let cur_kbd_level = hid_shared_bg.lock().map(|h| h.kbd_level).unwrap_or(0);
                     if idle_mins > 0 && cur_kbd_level > 0 {
                         if let Some(idle_ms) = get_idle_ms() {
@@ -556,6 +546,7 @@ impl RogApp {
             nvml,
             hid_tx,
             last_rgb_color: settings.rgb_color,
+            last_rgb_color2: settings.rgb_color2,
             last_rgb_send: Instant::now(),
             settings,
             applied_theme_id: None,
@@ -563,8 +554,8 @@ impl RogApp {
             boot_sound_enabled,
             panel_overdrive_supported,
             panel_overdrive_enabled,
+            cpu_ppt_supported,
             mini_hud_mode: false,
-            preview_mode,
         }
     }
 
@@ -573,6 +564,9 @@ impl RogApp {
         self.settings.perf_mode = id;
         self.settings.save();
         let _ = acpi::acpi_set(DEV_PERF_MODE, id);
+        if self.cpu_ppt_supported && self.settings.ppt_enabled {
+            let _ = acpi::set_cpu_ppt(self.settings.ppt_spl_w, self.settings.ppt_sppt_w);
+        }
         let name = match id {
             2 => "Silent",
             1 => "Turbo",
@@ -595,20 +589,23 @@ impl RogApp {
             self.settings.kbd_level = 2;
         }
         let lvl = self.settings.kbd_level;
-        let mode = self.settings.aura_mode;
+        let mode = self.settings.aura_mode.min(AURA_MODE_COUNT - 1);
         let speed = self.settings.aura_speed;
         let [r, g, b] = self.settings.rgb_color;
+        let [r2, g2, b2] = self.settings.rgb_color2;
 
         if let Ok(mut hs) = self.hid_shared.lock() {
             hs.kbd_level = lvl;
             hs.aura_mode = mode;
             hs.aura_speed = speed;
             hs.rgb_color = [r, g, b];
+            hs.rgb_color2 = [r2, g2, b2];
         }
         if let Ok(mut s) = self.shared.lock() {
             s.kbd_turned_off_by_idle = false;
         }
         self.last_rgb_color = [r, g, b];
+        self.last_rgb_color2 = [r2, g2, b2];
         self.last_rgb_send = Instant::now();
         self.settings.save();
 
@@ -620,9 +617,34 @@ impl RogApp {
                 r,
                 g,
                 b,
+                r2,
+                g2,
+                b2,
                 speed,
                 brightness: lvl,
             });
+        }
+    }
+
+    fn send_aura_power(&mut self) {
+        let lb = self.settings.lightbar_enabled;
+        let bs = self.settings.aura_boot_sleep;
+        if let Ok(mut hs) = self.hid_shared.lock() {
+            hs.lightbar_enabled = lb;
+            hs.aura_boot_sleep = bs;
+        }
+        self.settings.save();
+        let _ = self.hid_tx.send(HidCommand::SetAuraPower {
+            kbd_awake: true,
+            lightbar_awake: lb,
+            boot_sleep: bs,
+        });
+        if let Ok(mut s) = self.shared.lock() {
+            s.status_msg = format!(
+                "Aura Power updated: Lightbar {}, Boot/Sleep {}.",
+                if lb { "ON" } else { "OFF" },
+                if bs { "ON" } else { "OFF" }
+            );
         }
     }
 
@@ -670,9 +692,6 @@ impl RogApp {
     }
 
     fn refresh_bios_toggles(&mut self) {
-        if self.preview_mode {
-            return;
-        }
         if let Some(v) = acpi::get_boot_sound() {
             self.boot_sound_supported = true;
             self.boot_sound_enabled = v;
@@ -689,10 +708,17 @@ impl RogApp {
         }
         if let Ok(mut s) = self.shared.lock() {
             s.status_msg = format!(
-                "BIOS synced  |  Boot Sound: {}",
+                "BIOS synced  |  Boot Sound: {}  |  Overdrive: {}",
                 if !self.boot_sound_supported {
-                    "Unsupported"
+                    "N/A"
                 } else if self.boot_sound_enabled {
+                    "ON"
+                } else {
+                    "OFF"
+                },
+                if !self.panel_overdrive_supported {
+                    "N/A"
+                } else if self.panel_overdrive_enabled {
                     "ON"
                 } else {
                     "OFF"
@@ -709,7 +735,7 @@ impl RogApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
                 egui::WindowLevel::AlwaysOnTop,
             ));
-            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(530.0, 42.0)));
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(540.0, 42.0)));
             ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(16.0, 16.0)));
         } else {
             let pinned = PIN_ALWAYS_ON_TOP.load(Ordering::SeqCst);
@@ -721,15 +747,31 @@ impl RogApp {
                 egui::WindowLevel::Normal
             };
             ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(level));
-            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(580.0, 690.0)));
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(590.0, 700.0)));
         }
     }
 
-    fn sync_from_background(&mut self) -> (u32, bool, String, HardwareStats, u8, u32, u32, bool, u8, u8, u8, bool, String) {
+    fn sync_from_background(
+        &mut self,
+    ) -> (
+        u32,
+        bool,
+        String,
+        HardwareStats,
+        u8,
+        String,
+        u32,
+        u32,
+        bool,
+        u8,
+        u8,
+        u8,
+        bool,
+        String,
+    ) {
         let mut need_save = false;
 
-        // 1. Sync hardware Fn-key updates from HID listener
-        let last_hid_code = if let Ok(mut hs) = self.hid_shared.lock() {
+        let (last_hid_code, hid_status) = if let Ok(mut hs) = self.hid_shared.lock() {
             if hs.dirty_settings {
                 hs.dirty_settings = false;
                 self.settings.kbd_level = hs.kbd_level;
@@ -744,12 +786,11 @@ impl RogApp {
                     hs.status_msg.clear();
                 }
             }
-            hs.last_hid_code
+            (hs.last_hid_code, hs.hid_status.clone())
         } else {
-            0
+            (0, "HID Unavailable".into())
         };
 
-        // 2. Snapshot SharedState
         let (
             gpu_eco,
             gpu_switching,
@@ -796,6 +837,7 @@ impl RogApp {
             status_msg,
             stats,
             last_hid_code,
+            hid_status,
             current_hz,
             max_hz,
             trip_mode_100,
@@ -822,7 +864,6 @@ impl RogApp {
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 ui.horizontal(|ui| {
-                    // CPU
                     ui.label(egui::RichText::new("CPU").size(11.0).color(pal.text_sub).strong());
                     ui.label(
                         egui::RichText::new(format!("{}°C", stats.cpu_temp))
@@ -831,14 +872,16 @@ impl RogApp {
                             .color(temp_color(stats.cpu_temp, pal)),
                     );
                     ui.label(
-                        egui::RichText::new(format!("{:.0}% • {} RPM", stats.cpu_usage, stats.cpu_fan_rpm))
-                            .size(11.0)
-                            .color(pal.text_sub),
+                        egui::RichText::new(format!(
+                            "{:.0}% • {} RPM",
+                            stats.cpu_usage, stats.cpu_fan_rpm
+                        ))
+                        .size(11.0)
+                        .color(pal.text_sub),
                     );
 
                     ui.separator();
 
-                    // GPU
                     ui.label(egui::RichText::new("GPU").size(11.0).color(pal.text_sub).strong());
                     if gpu_eco == 1 {
                         ui.label(
@@ -906,7 +949,8 @@ impl RogApp {
                 _ => ("BIOS Auto", pal.ok),
             };
             ui.horizontal(|ui| {
-                let (bar_rect, _) = ui.allocate_exact_size(egui::vec2(3.5, 14.0), egui::Sense::hover());
+                let (bar_rect, _) =
+                    ui.allocate_exact_size(egui::vec2(3.5, 14.0), egui::Sense::hover());
                 ui.painter().rect_filled(bar_rect, 2.0, pal.accent);
                 ui.label(
                     egui::RichText::new("Performance Profile")
@@ -914,11 +958,7 @@ impl RogApp {
                         .strong()
                         .color(pal.text_main),
                 );
-                ui.label(
-                    egui::RichText::new("(Fn+F5)")
-                        .size(11.0)
-                        .color(pal.text_sub),
-                );
+                ui.label(egui::RichText::new("(Fn+F5)").size(11.0).color(pal.text_sub));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
                         .add(
@@ -1030,7 +1070,6 @@ impl RogApp {
 
             ui.add_space(6.0);
 
-            // Separate, logical Super Eco one-click macro bar
             let is_super_eco_active = self.settings.perf_mode == 2
                 && gpu_eco == 1
                 && current_hz <= 65
@@ -1054,7 +1093,11 @@ impl RogApp {
                             egui::RichText::new("Quick Macro: Super Eco")
                                 .size(11.8)
                                 .strong()
-                                .color(if is_super_eco_active { pal.ok } else { pal.text_main }),
+                                .color(if is_super_eco_active {
+                                    pal.ok
+                                } else {
+                                    pal.text_main
+                                }),
                         );
                         ui.label(
                             egui::RichText::new("Silent + Eco + 60 Hz + Kbd Off")
@@ -1111,9 +1154,8 @@ impl RogApp {
 
         ui.add_space(7.0);
 
-        // 3. DISPLAY & BATTERY CARE (Logically separated rows)
+        // 3. DISPLAY & BATTERY CARE
         draw_card(ui, pal, |ui| {
-            // Row A: Display
             section_header(
                 ui,
                 "Display",
@@ -1199,7 +1241,6 @@ impl RogApp {
             ui.separator();
             ui.add_space(6.0);
 
-            // Row B: Battery Care
             let health_text = format!(
                 "Health {:.0}% ({:.1}/{:.0} Wh)",
                 stats.battery_health_pct, stats.battery_full_wh, stats.battery_design_wh
@@ -1213,8 +1254,8 @@ impl RogApp {
                         .size(12.0)
                         .strong(),
                 );
-                let slider = egui::Slider::new(&mut self.settings.battery_limit, 40..=100)
-                    .show_value(false);
+                let slider =
+                    egui::Slider::new(&mut self.settings.battery_limit, 40..=100).show_value(false);
                 if ui.add(slider).changed() {
                     let _ = acpi::acpi_set(DEV_BATTERY_LIMIT, self.settings.battery_limit);
                     if let Ok(mut s) = self.shared.lock() {
@@ -1320,7 +1361,7 @@ impl RogApp {
 
         ui.add_space(7.0);
 
-        // 4. COMPACT KEYBOARD QUICK BAR (Full studio lives in Lighting tab)
+        // 4. COMPACT KEYBOARD QUICK BAR
         draw_card(ui, pal, |ui| {
             ui.horizontal(|ui| {
                 let (bar_rect, _) =
@@ -1367,7 +1408,6 @@ impl RogApp {
                         self.page = ViewPage::Lighting;
                     }
 
-                    // Active RGB color dot + mode name
                     let [r, g, b] = self.settings.rgb_color;
                     ui.label(
                         egui::RichText::new(aura_mode_name(self.settings.aura_mode))
@@ -1392,7 +1432,7 @@ impl RogApp {
 
         ui.add_space(7.0);
 
-        // 5. LIVE THERMAL HISTORY (60s) WITH LEGEND & CROSSHAIR
+        // 5. LIVE THERMAL HISTORY (60s)
         draw_card(ui, pal, |ui| {
             ui.horizontal(|ui| {
                 let (bar_rect, _) =
@@ -1579,17 +1619,20 @@ impl RogApp {
                     ui,
                     "Factory BIOS Control Active",
                     Some((
-                        &format!("CPU {} RPM  •  GPU {} RPM", stats.cpu_fan_rpm, stats.gpu_fan_rpm),
+                        &format!(
+                            "CPU {} RPM  •  GPU {} RPM",
+                            stats.cpu_fan_rpm, stats.gpu_fan_rpm
+                        ),
                         pal.ok,
                     )),
                     pal,
                 );
-                ui.add_space(6.0);
+                ui.add_space(5.0);
                 ui.label(
                     egui::RichText::new(
                         "Fans are fully managed by ASUS EC/BIOS based on your active Operating Profile (Silent / Performance / Turbo). Switch to Manual Speed or Custom Curve above to override.",
                     )
-                    .size(12.0)
+                    .size(11.8)
                     .color(pal.text_sub),
                 );
             });
@@ -1604,14 +1647,18 @@ impl RogApp {
                         } else {
                             "Auto-boosts >=78°C"
                         },
-                        if thermal_override { pal.danger } else { pal.text_sub },
+                        if thermal_override {
+                            pal.danger
+                        } else {
+                            pal.text_sub
+                        },
                     )),
                     pal,
                 );
-                ui.add_space(8.0);
+                ui.add_space(7.0);
 
                 ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new("CPU Fan:").size(12.5).strong());
+                    ui.label(egui::RichText::new("CPU Fan:").size(12.2).strong());
                     if ui
                         .add(egui::Slider::new(&mut man_cpu, 0..=100).suffix("%"))
                         .changed()
@@ -1628,9 +1675,9 @@ impl RogApp {
                     });
                 });
 
-                ui.add_space(5.0);
+                ui.add_space(4.0);
                 ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new("GPU Fan:").size(12.5).strong());
+                    ui.label(egui::RichText::new("GPU Fan:").size(12.2).strong());
                     if ui
                         .add(egui::Slider::new(&mut man_gpu, 0..=100).suffix("%"))
                         .changed()
@@ -1647,7 +1694,7 @@ impl RogApp {
                     });
                 });
 
-                ui.add_space(8.0);
+                ui.add_space(7.0);
                 ui.horizontal(|ui| {
                     ui.label(egui::RichText::new("Presets:").size(11.5).color(pal.text_sub));
                     for (pct, label) in [
@@ -1665,7 +1712,6 @@ impl RogApp {
                 });
             });
         } else {
-            // INTERACTIVE DRAG-AND-DROP 8-POINT FAN CURVE EDITOR
             draw_card(ui, pal, |ui| {
                 ui.horizontal(|ui| {
                     let (bar_rect, _) =
@@ -1673,11 +1719,25 @@ impl RogApp {
                     ui.painter().rect_filled(bar_rect, 2.0, pal.accent);
                     ui.label(
                         egui::RichText::new("Interactive Fan Curve (Drag Points)")
-                            .size(13.0)
+                            .size(12.8)
                             .strong(),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.small_button("Max Cooling").clicked() {
+                        if ui
+                            .small_button("Load BIOS")
+                            .on_hover_text("Read real factory fan curve from ROG BIOS")
+                            .clicked()
+                        {
+                            if let Some(c) = acpi::read_factory_fan_curve(DEV_CPU_FAN_CURVE) {
+                                self.settings.cpu_curve = c;
+                                changed = true;
+                            }
+                            if let Some(g) = acpi::read_factory_fan_curve(DEV_GPU_FAN_CURVE) {
+                                self.settings.gpu_curve = g;
+                                changed = true;
+                            }
+                        }
+                        if ui.small_button("Max").clicked() {
                             self.settings.cpu_curve = [40, 50, 65, 75, 85, 95, 100, 100];
                             self.settings.gpu_curve = [40, 50, 65, 75, 85, 95, 100, 100];
                             changed = true;
@@ -1695,9 +1755,7 @@ impl RogApp {
                     });
                 });
 
-                ui.add_space(6.0);
-
-                // Curve target switcher: CPU vs GPU
+                ui.add_space(5.0);
                 ui.horizontal(|ui| {
                     let is_cpu = self.curve_target == CurveTarget::Cpu;
                     if ui
@@ -1707,7 +1765,7 @@ impl RogApp {
                                     "Editing: CPU Curve ({}°C • {} RPM)",
                                     stats.cpu_temp, stats.cpu_fan_rpm
                                 ))
-                                .size(11.5)
+                                .size(11.3)
                                 .strong()
                                 .color(if is_cpu {
                                     egui::Color32::WHITE
@@ -1733,7 +1791,7 @@ impl RogApp {
                                     "Editing: GPU Curve ({}°C • {} RPM)",
                                     stats.gpu_temp, stats.gpu_fan_rpm
                                 ))
-                                .size(11.5)
+                                .size(11.3)
                                 .strong()
                                 .color(if !is_cpu {
                                     egui::Color32::WHITE
@@ -1753,10 +1811,8 @@ impl RogApp {
                     }
                 });
 
-                ui.add_space(6.0);
-
-                // Interactive Canvas
-                let canvas_size = egui::vec2(ui.available_width(), 175.0);
+                ui.add_space(5.0);
+                let canvas_size = egui::vec2(ui.available_width(), 165.0);
                 let (rect, response) =
                     ui.allocate_exact_size(canvas_size, egui::Sense::click_and_drag());
                 let painter = ui.painter_at(rect);
@@ -1771,7 +1827,6 @@ impl RogApp {
                 let w = (right - left).max(10.0);
                 let h = (bottom - top).max(10.0);
 
-                // Horizontal % grid lines
                 for pct in [0u8, 25, 50, 75, 100] {
                     let y = bottom - (pct as f32 / 100.0) * h;
                     painter.line_segment(
@@ -1787,12 +1842,14 @@ impl RogApp {
                     );
                 }
 
-                // Vertical temp grid lines & labels
                 for (i, &t) in CURVE_TEMPS.iter().enumerate() {
                     let x = left + (i as f32 / 7.0) * w;
                     painter.line_segment(
                         [egui::pos2(x, top), egui::pos2(x, bottom)],
-                        egui::Stroke::new(0.6_f32, egui::Color32::from_rgba_unmultiplied(128, 128, 145, 45)),
+                        egui::Stroke::new(
+                            0.6_f32,
+                            egui::Color32::from_rgba_unmultiplied(128, 128, 145, 45),
+                        ),
                     );
                     painter.text(
                         egui::pos2(x, rect.bottom() - 9.0),
@@ -1803,7 +1860,6 @@ impl RogApp {
                     );
                 }
 
-                // Live current temp marker line
                 let live_temp = match self.curve_target {
                     CurveTarget::Cpu => stats.cpu_temp,
                     CurveTarget::Gpu => stats.gpu_temp,
@@ -1816,7 +1872,6 @@ impl RogApp {
                     );
                 }
 
-                // Handle click/drag interaction on active curve
                 if response.dragged() || response.clicked() {
                     if let Some(pos) = response.interact_pointer_pos() {
                         let ratio_x = ((pos.x - left) / w).clamp(0.0, 1.0);
@@ -1885,7 +1940,6 @@ impl RogApp {
                     }
                 };
 
-                // Draw inactive curve behind, active curve on top
                 match self.curve_target {
                     CurveTarget::Cpu => {
                         draw_curve(&self.settings.gpu_curve, gpu_col, false);
@@ -1900,9 +1954,9 @@ impl RogApp {
                 ui.add_space(4.0);
                 ui.label(
                     egui::RichText::new(
-                        "Tip: Click or drag any point directly on the graph. Safety floor enforced automatically (>=80°C min 70%, >=90°C min 90%).",
+                        "Click or drag points directly on the chart. Safety floor enforced (>=80°C min 70%, >=90°C min 90%).",
                     )
-                    .size(10.8)
+                    .size(10.6)
                     .color(pal.text_sub),
                 );
             });
@@ -1944,7 +1998,7 @@ impl RogApp {
 
         ui.add_space(7.0);
 
-        // 3. CPU TURBO BOOST CONTROL
+        // 3. CPU TURBO BOOST
         draw_card(ui, pal, |ui| {
             section_header(
                 ui,
@@ -1968,7 +2022,7 @@ impl RogApp {
                         true,
                         pal.accent,
                         pal,
-                        egui::vec2(w, 46.0),
+                        egui::vec2(w, 44.0),
                     ) {
                         self.settings.cpu_boost = b_id;
                         self.settings.save();
@@ -1981,22 +2035,121 @@ impl RogApp {
                 }
             });
         });
+
+        // 4. RYZEN CPU POWER LIMITS (SPL & sPPT — Supported natively on ROG Strix G513IM!)
+        if self.cpu_ppt_supported {
+            ui.add_space(7.0);
+            draw_card(ui, pal, |ui| {
+                ui.horizontal(|ui| {
+                    let (bar_rect, _) =
+                        ui.allocate_exact_size(egui::vec2(3.5, 14.0), egui::Sense::hover());
+                    ui.painter().rect_filled(bar_rect, 2.0, pal.accent);
+                    ui.label(
+                        egui::RichText::new("CPU Power Limits (SPL / sPPT)")
+                            .size(12.8)
+                            .strong(),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let mut en = self.settings.ppt_enabled;
+                        if toggle_switch(ui, &mut en, true, pal) {
+                            self.settings.ppt_enabled = en;
+                            self.settings.save();
+                            if en {
+                                let _ = acpi::set_cpu_ppt(
+                                    self.settings.ppt_spl_w,
+                                    self.settings.ppt_sppt_w,
+                                );
+                                if let Ok(mut s) = self.shared.lock() {
+                                    s.status_msg = format!(
+                                        "CPU PPT Applied: SPL {}W / sPPT {}W.",
+                                        self.settings.ppt_spl_w, self.settings.ppt_sppt_w
+                                    );
+                                }
+                            } else {
+                                let _ = acpi::acpi_set(DEV_PERF_MODE, self.settings.perf_mode);
+                                if let Ok(mut s) = self.shared.lock() {
+                                    s.status_msg = "CPU PPT reset to active profile defaults.".into();
+                                }
+                            }
+                        }
+                        ui.label(
+                            egui::RichText::new(if self.settings.ppt_enabled {
+                                "Custom Active"
+                            } else {
+                                "Profile Default"
+                            })
+                            .size(11.0)
+                            .color(if self.settings.ppt_enabled {
+                                pal.ok
+                            } else {
+                                pal.text_sub
+                            }),
+                        );
+                    });
+                });
+
+                if self.settings.ppt_enabled {
+                    ui.add_space(6.0);
+                    let mut ppt_changed = false;
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("Sustained (SPL):").size(11.8));
+                        if ui
+                            .add(egui::Slider::new(&mut self.settings.ppt_spl_w, 15..=80).suffix(" W"))
+                            .changed()
+                        {
+                            if self.settings.ppt_sppt_w < self.settings.ppt_spl_w {
+                                self.settings.ppt_sppt_w = self.settings.ppt_spl_w;
+                            }
+                            ppt_changed = true;
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("Short Boost (sPPT):").size(11.8));
+                        if ui
+                            .add(egui::Slider::new(&mut self.settings.ppt_sppt_w, 15..=80).suffix(" W"))
+                            .changed()
+                        {
+                            if self.settings.ppt_sppt_w < self.settings.ppt_spl_w {
+                                self.settings.ppt_spl_w = self.settings.ppt_sppt_w;
+                            }
+                            ppt_changed = true;
+                        }
+                    });
+                    if ppt_changed {
+                        let _ =
+                            acpi::set_cpu_ppt(self.settings.ppt_spl_w, self.settings.ppt_sppt_w);
+                        self.settings.save();
+                        if let Ok(mut s) = self.shared.lock() {
+                            s.status_msg = format!(
+                                "CPU Power Limits: SPL {}W / sPPT {}W.",
+                                self.settings.ppt_spl_w, self.settings.ppt_sppt_w
+                            );
+                        }
+                    }
+                }
+            });
+        }
     }
 
-    fn render_lighting(&mut self, ui: &mut egui::Ui, pal: &ThemePalette) {
-        // 1. BRIGHTNESS & EFFECT MODE
+    fn render_lighting(&mut self, ui: &mut egui::Ui, pal: &ThemePalette, hid_status: &str) {
+        // 1. BRIGHTNESS & AURA EFFECT MODES (All 5 real PID_1866 modes!)
         draw_card(ui, pal, |ui| {
+            let ok_col = if hid_status.starts_with("Connected") {
+                pal.ok
+            } else {
+                pal.warn
+            };
             section_header(
                 ui,
                 "Keyboard Backlight & Aura",
-                Some(("Fn+F2 / Fn+F3 / Fn+F4", pal.text_sub)),
+                Some((hid_status, ok_col)),
                 pal,
             );
-            ui.add_space(7.0);
+            ui.add_space(6.0);
 
-            ui.label(egui::RichText::new("Brightness").size(11.5).color(pal.text_sub));
+            ui.label(egui::RichText::new("Brightness (Fn+F2 / Fn+F3)").size(11.3).color(pal.text_sub));
             ui.add_space(3.0);
-            let bw = (ui.available_width() - 21.0) / 4.0;
+            let bw4 = (ui.available_width() - 21.0) / 4.0;
             ui.horizontal(|ui| {
                 for (lvl, name) in [
                     (0u8, "Off (0%)"),
@@ -2007,7 +2160,7 @@ impl RogApp {
                     let active = self.settings.kbd_level == lvl;
                     let btn = egui::Button::new(
                         egui::RichText::new(name)
-                            .size(12.0)
+                            .size(11.8)
                             .strong()
                             .color(if active {
                                 egui::Color32::WHITE
@@ -2016,7 +2169,7 @@ impl RogApp {
                             }),
                     )
                     .fill(if active { pal.accent } else { pal.btn_inactive })
-                    .min_size(egui::vec2(bw, 30.0));
+                    .min_size(egui::vec2(bw4, 28.0));
 
                     if ui.add(btn).clicked() {
                         self.settings.kbd_level = lvl;
@@ -2026,9 +2179,9 @@ impl RogApp {
                 }
             });
 
-            ui.add_space(8.0);
+            ui.add_space(7.0);
             ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("Aura Effect").size(11.5).color(pal.text_sub));
+                ui.label(egui::RichText::new("Aura Effect (Fn+F4)").size(11.3).color(pal.text_sub));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     for (spd_id, spd_name) in [(2u8, "Fast"), (1, "Med"), (0, "Slow")] {
                         let active = self.settings.aura_speed == spd_id;
@@ -2036,7 +2189,7 @@ impl RogApp {
                             .add(
                                 egui::Button::new(
                                     egui::RichText::new(spd_name)
-                                        .size(11.0)
+                                        .size(10.8)
                                         .color(if active {
                                             egui::Color32::WHITE
                                         } else {
@@ -2051,22 +2204,24 @@ impl RogApp {
                             self.send_current_aura(true);
                         }
                     }
-                    ui.label(egui::RichText::new("Speed:").size(11.5).color(pal.text_sub));
+                    ui.label(egui::RichText::new("Speed:").size(11.2).color(pal.text_sub));
                 });
             });
 
             ui.add_space(3.0);
+            let bw5 = (ui.available_width() - 28.0) / 5.0;
             ui.horizontal(|ui| {
                 for (m_id, m_name) in [
                     (0u8, "Static"),
                     (1, "Breathing"),
-                    (2, "Color Cycle"),
-                    (3, "Strobe"),
+                    (2, "Cycle"),
+                    (3, "Rainbow"),
+                    (4, "Strobe"),
                 ] {
                     let active = self.settings.aura_mode == m_id;
                     let btn = egui::Button::new(
                         egui::RichText::new(m_name)
-                            .size(12.0)
+                            .size(11.5)
                             .strong()
                             .color(if active {
                                 egui::Color32::WHITE
@@ -2075,12 +2230,12 @@ impl RogApp {
                             }),
                     )
                     .fill(if active { pal.accent } else { pal.btn_inactive })
-                    .min_size(egui::vec2(bw, 28.0));
+                    .min_size(egui::vec2(bw5, 27.0));
 
                     if ui.add(btn).clicked() {
                         self.settings.aura_mode = m_id;
                         self.send_current_aura(true);
-                        show_screen_osd_popup(&format!("Aura Mode: {}", m_name));
+                        show_screen_osd_popup(&format!("Aura Mode: {}", aura_mode_name(m_id)));
                     }
                 }
             });
@@ -2094,26 +2249,36 @@ impl RogApp {
                 let (bar_rect, _) =
                     ui.allocate_exact_size(egui::vec2(3.5, 14.0), egui::Sense::hover());
                 ui.painter().rect_filled(bar_rect, 2.0, pal.accent);
-                ui.label(egui::RichText::new("Color Palette").size(13.0).strong());
+                ui.label(egui::RichText::new("Color Palette").size(12.8).strong());
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.color_edit_button_srgb(&mut self.settings.rgb_color);
                     let [r, g, b] = self.settings.rgb_color;
                     ui.label(
-                        egui::RichText::new(format!("#{:02X}{:02X}{:02X}", r, g, b))
-                            .size(11.5)
+                        egui::RichText::new(format!("Primary #{:02X}{:02X}{:02X}", r, g, b))
+                            .size(11.0)
                             .color(pal.text_sub),
                     );
+                    // Secondary color picker for Breathing mode!
+                    if self.settings.aura_mode == 1 {
+                        ui.separator();
+                        ui.color_edit_button_srgb(&mut self.settings.rgb_color2);
+                        ui.label(
+                            egui::RichText::new("Pulse Color 2:")
+                                .size(11.0)
+                                .color(pal.text_sub),
+                        );
+                    }
                 });
             });
 
-            // Throttled live send while dragging the custom RGB picker
-            if self.settings.rgb_color != self.last_rgb_color
+            if (self.settings.rgb_color != self.last_rgb_color
+                || self.settings.rgb_color2 != self.last_rgb_color2)
                 && self.last_rgb_send.elapsed() >= Duration::from_millis(65)
             {
                 self.send_current_aura(true);
             }
 
-            ui.add_space(7.0);
+            ui.add_space(6.0);
             let cw = (ui.available_width() - 21.0) / 4.0;
             for row in 0..3 {
                 ui.horizontal(|ui| {
@@ -2122,9 +2287,8 @@ impl RogApp {
                         let is_sel = self.settings.rgb_color == rgb;
                         let swatch_col = egui::Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
 
-                        // Clean card-styled preset chip with a crisp color dot instead of glaring neon rectangles
                         let (rect, resp) =
-                            ui.allocate_exact_size(egui::vec2(cw, 30.0), egui::Sense::click());
+                            ui.allocate_exact_size(egui::vec2(cw, 29.0), egui::Sense::click());
                         let bg = if is_sel {
                             pal.accent_soft
                         } else if resp.hovered() {
@@ -2146,14 +2310,14 @@ impl RogApp {
                         );
                         painter.circle_filled(
                             egui::pos2(rect.left() + 14.0, rect.center().y),
-                            6.5,
+                            6.2,
                             swatch_col,
                         );
                         painter.text(
-                            egui::pos2(rect.left() + 26.0, rect.center().y),
+                            egui::pos2(rect.left() + 25.0, rect.center().y),
                             egui::Align2::LEFT_CENTER,
                             name,
-                            egui::FontId::proportional(11.5),
+                            egui::FontId::proportional(11.3),
                             pal.text_main,
                         );
 
@@ -2171,28 +2335,36 @@ impl RogApp {
 
         ui.add_space(7.0);
 
-        // 3. IDLE BACKLIGHT AUTO-OFF (Logically grouped under Lighting!)
+        // 3. LIGHTBAR, BOOT/SLEEP ZONES & IDLE AUTO-OFF (ROG Strix G513IM Zones!)
         draw_card(ui, pal, |ui| {
-            section_header(
-                ui,
-                "Power Saving",
-                Some((
-                    if self.settings.idle_kbd_off_mins == 0 {
-                        "Always On"
-                    } else {
-                        "Auto-Off Active"
-                    },
-                    if self.settings.idle_kbd_off_mins == 0 {
-                        pal.text_sub
-                    } else {
-                        pal.ok
-                    },
-                )),
-                pal,
-            );
-            ui.add_space(6.0);
+            section_header(ui, "Lighting Zones & Power Saving", None, pal);
+            ui.add_space(5.0);
+
             ui.horizontal(|ui| {
-                ui.label("Turn off keyboard backlight when idle (0 = Disabled):");
+                ui.label(egui::RichText::new("Chassis Lightbar (ROG Strix Underglow)").size(11.8).strong());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if toggle_switch(ui, &mut self.settings.lightbar_enabled, true, pal) {
+                        self.send_aura_power();
+                    }
+                });
+            });
+
+            ui.add_space(3.0);
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("Boot & Sleep Lighting Animation").size(11.8).strong());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if toggle_switch(ui, &mut self.settings.aura_boot_sleep, true, pal) {
+                        self.send_aura_power();
+                    }
+                });
+            });
+
+            ui.add_space(5.0);
+            ui.separator();
+            ui.add_space(4.0);
+
+            ui.horizontal(|ui| {
+                ui.label("Auto-off backlight when idle (0 = Disabled):");
                 if ui
                     .add(
                         egui::Slider::new(&mut self.settings.idle_kbd_off_mins, 0..=10)
@@ -2206,11 +2378,6 @@ impl RogApp {
                     self.settings.save();
                 }
             });
-            ui.label(
-                egui::RichText::new("Works automatically even when minimized to the system tray.")
-                    .size(10.8)
-                    .color(pal.text_sub),
-            );
         });
     }
 
@@ -2220,9 +2387,10 @@ impl RogApp {
         pal: &ThemePalette,
         stats: &HardwareStats,
         last_hid_code: u8,
+        hid_status: &str,
         laptop_model: &str,
     ) {
-        // 1. BIOS & FIRMWARE CONTROLS (BOOT SOUND + PANEL OVERDRIVE)
+        // 1. BIOS & FIRMWARE CONTROLS
         draw_card(ui, pal, |ui| {
             ui.horizontal(|ui| {
                 let (bar_rect, _) =
@@ -2230,7 +2398,7 @@ impl RogApp {
                 ui.painter().rect_filled(bar_rect, 2.0, pal.accent);
                 ui.label(
                     egui::RichText::new("BIOS & Firmware Controls")
-                        .size(13.0)
+                        .size(12.8)
                         .strong(),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -2243,14 +2411,14 @@ impl RogApp {
                     }
                 });
             });
-            ui.add_space(8.0);
+            ui.add_space(6.0);
 
             // BIOS BOOT SOUND ROW
             egui::Frame::none()
                 .fill(pal.surface)
                 .stroke(egui::Stroke::new(1.0_f32, pal.card_border))
                 .rounding(egui::Rounding::same(pal.rounding))
-                .inner_margin(egui::Margin::symmetric(10.0, 8.0))
+                .inner_margin(egui::Margin::symmetric(10.0, 7.0))
                 .show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
                     ui.horizontal(|ui| {
@@ -2258,7 +2426,7 @@ impl RogApp {
                             ui.horizontal(|ui| {
                                 ui.label(
                                     egui::RichText::new("BIOS Boot Sound (POST Logo Chime)")
-                                        .size(12.5)
+                                        .size(12.2)
                                         .strong(),
                                 );
                                 if self.boot_sound_supported {
@@ -2282,9 +2450,9 @@ impl RogApp {
                             });
                             ui.label(
                                 egui::RichText::new(
-                                    "Turn the ROG startup sound on/off directly via ASUS ACPI (0x00130022) without entering BIOS.",
+                                    "Toggle ROG startup sound directly via ASUS ACPI (0x00130022) without entering BIOS.",
                                 )
-                                .size(11.0)
+                                .size(10.8)
                                 .color(pal.text_sub),
                             );
                         });
@@ -2297,14 +2465,14 @@ impl RogApp {
                     });
                 });
 
-            ui.add_space(6.0);
+            ui.add_space(5.0);
 
             // LCD PANEL OVERDRIVE ROW
             egui::Frame::none()
                 .fill(pal.surface)
                 .stroke(egui::Stroke::new(1.0_f32, pal.card_border))
                 .rounding(egui::Rounding::same(pal.rounding))
-                .inner_margin(egui::Margin::symmetric(10.0, 8.0))
+                .inner_margin(egui::Margin::symmetric(10.0, 7.0))
                 .show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
                     ui.horizontal(|ui| {
@@ -2312,18 +2480,29 @@ impl RogApp {
                             ui.horizontal(|ui| {
                                 ui.label(
                                     egui::RichText::new("LCD Panel Overdrive (3ms Response)")
-                                        .size(12.5)
+                                        .size(12.2)
                                         .strong(),
                                 );
-                                if !self.panel_overdrive_supported {
-                                    badge_pill(ui, "Not reported by BIOS", pal.text_sub, pal);
+                                if self.panel_overdrive_supported {
+                                    badge_pill(
+                                        ui,
+                                        if self.panel_overdrive_enabled { "ON" } else { "OFF" },
+                                        if self.panel_overdrive_enabled {
+                                            pal.ok
+                                        } else {
+                                            pal.text_sub
+                                        },
+                                        pal,
+                                    );
+                                } else {
+                                    badge_pill(ui, "Not reported", pal.text_sub, pal);
                                 }
                             });
                             ui.label(
                                 egui::RichText::new(
                                     "Reduces motion blur on supported ASUS ROG panels (ACPI 0x00050019).",
                                 )
-                                .size(11.0)
+                                .size(10.8)
                                 .color(pal.text_sub),
                             );
                         });
@@ -2337,19 +2516,19 @@ impl RogApp {
                 });
         });
 
-        ui.add_space(7.0);
+        ui.add_space(6.0);
 
-        // 2. AUTOMATION & APP BEHAVIOR
+        // 2. AUTOMATION & BEHAVIOR
         draw_card(ui, pal, |ui| {
             section_header(ui, "Automation & Behavior", None, pal);
-            ui.add_space(6.0);
+            ui.add_space(5.0);
 
             let row_toggle = |ui: &mut egui::Ui, label: &str, desc: &str, val: &mut bool| -> bool {
                 let mut changed = false;
                 ui.horizontal(|ui| {
                     ui.vertical(|ui| {
-                        ui.label(egui::RichText::new(label).size(12.0).strong());
-                        ui.label(egui::RichText::new(desc).size(10.8).color(pal.text_sub));
+                        ui.label(egui::RichText::new(label).size(11.8).strong());
+                        ui.label(egui::RichText::new(desc).size(10.5).color(pal.text_sub));
                     });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if toggle_switch(ui, val, true, pal) {
@@ -2357,7 +2536,7 @@ impl RogApp {
                         }
                     });
                 });
-                ui.add_space(4.0);
+                ui.add_space(3.0);
                 changed
             };
 
@@ -2396,20 +2575,20 @@ impl RogApp {
 
             if row_toggle(
                 ui,
-                "Auto-Stop Armoury Crate Bloatware on Startup",
-                "Keeps AsusOptimization running while stopping conflicting Armoury Crate services",
+                "Auto-Stop Armoury Crate & ROG Live Service on Startup",
+                "Stops conflicting Armoury Crate + ROG Live Aura daemon while keeping AsusOptimization active",
                 &mut self.settings.auto_kill_ac,
             ) {
                 self.settings.save();
             }
         });
 
-        ui.add_space(7.0);
+        ui.add_space(6.0);
 
         // 3. UI THEME
         draw_card(ui, pal, |ui| {
             section_header(ui, "Appearance & Theme", None, pal);
-            ui.add_space(6.0);
+            ui.add_space(5.0);
             ui.horizontal_wrapped(|ui| {
                 for (t_id, t_name) in [
                     (0u8, "ROG Crimson"),
@@ -2423,7 +2602,7 @@ impl RogApp {
                         .add(
                             egui::Button::new(
                                 egui::RichText::new(t_name)
-                                    .size(11.8)
+                                    .size(11.5)
                                     .strong()
                                     .color(if active {
                                         egui::Color32::WHITE
@@ -2442,18 +2621,23 @@ impl RogApp {
             });
         });
 
-        ui.add_space(7.0);
+        ui.add_space(6.0);
 
         // 4. SERVICES & DIAGNOSTICS
         draw_card(ui, pal, |ui| {
-            section_header(ui, "Services & Diagnostics", Some((laptop_model, pal.text_sub)), pal);
-            ui.add_space(6.0);
+            section_header(
+                ui,
+                "Services & Diagnostics",
+                Some((laptop_model, pal.text_sub)),
+                pal,
+            );
+            ui.add_space(5.0);
 
             ui.horizontal(|ui| {
-                if ui.button("Stop Armoury Crate Now").clicked() {
+                if ui.button("Stop Armoury Crate & ROG Live Now").clicked() {
                     kill_only_armoury_crate_bloatware();
                     let _ = self.hid_tx.send(HidCommand::ReInit);
-                    show_screen_osd_popup("Armoury Crate Services Stopped");
+                    show_screen_osd_popup("Stopped Conflicting ASUS Services");
                 }
 
                 if ui.button("Reconnect Keyboard HID").clicked() {
@@ -2462,20 +2646,24 @@ impl RogApp {
                 }
             });
 
-            ui.add_space(6.0);
+            ui.add_space(5.0);
             ui.label(
                 egui::RichText::new(format!(
-                    "Battery: {:.1} / {:.1} Wh ({:.0}% health)  |  Last HID Key: 0x{:02X}  |  Toggle Window: Ctrl+Shift+F12",
-                    stats.battery_full_wh, stats.battery_design_wh, stats.battery_health_pct, last_hid_code
+                    "HID: {}  |  Last Key: 0x{:02X}  |  Battery: {:.1}/{:.1} Wh ({:.0}%)",
+                    hid_status,
+                    last_hid_code,
+                    stats.battery_full_wh,
+                    stats.battery_design_wh,
+                    stats.battery_health_pct
                 ))
-                .size(10.8)
+                .size(10.6)
                 .color(pal.text_sub),
             );
             ui.label(
                 egui::RichText::new(
-                    "Fn+F2 (0xC5) Kbd -  •  Fn+F3 (0xC4) Kbd +  •  Fn+F4 (0xB3) Aura  •  Fn+F5 (0xAE) Profile  •  ROG Key (0x38)",
+                    "Fn+F2/F3 Kbd  •  Fn+F4 Aura (5 modes)  •  Fn+F5 Profile  •  ROG Key / Ctrl+Shift+F12 Window",
                 )
-                .size(10.5)
+                .size(10.4)
                 .color(pal.text_sub),
             );
         });
@@ -2486,22 +2674,20 @@ impl eframe::App for RogApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let _ = get_main_hwnd();
 
-        if !self.preview_mode && ctx.input(|i| i.viewport().close_requested()) {
+        if ctx.input(|i| i.viewport().close_requested()) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             hide_main_window_to_tray();
         }
 
-        // Apply saved pin state once window handle is known
         if self.applied_theme_id.is_none() && self.settings.always_on_top {
             apply_topmost_state(true);
         }
 
-        // Handle global hotkeys
         let hk_ev = HOTKEY_EVENT.lock().ok().and_then(|mut h| h.take());
         if let Some(hk_id) = hk_ev {
             match hk_id {
                 3 => {
-                    self.settings.aura_mode = (self.settings.aura_mode + 1) % 4;
+                    self.settings.aura_mode = (self.settings.aura_mode + 1) % AURA_MODE_COUNT;
                     self.send_current_aura(true);
                     show_screen_osd_popup(&format!(
                         "Aura Mode: {}",
@@ -2520,7 +2706,6 @@ impl eframe::App for RogApp {
             }
         }
 
-        // Handle system tray menu commands
         let tray_cmd = TRAY_ACTION.lock().ok().and_then(|mut a| a.take());
         if let Some(cmd) = tray_cmd {
             match cmd {
@@ -2570,6 +2755,7 @@ impl eframe::App for RogApp {
             status_msg,
             stats,
             last_hid_code,
+            hid_status,
             current_hz,
             max_hz,
             trip_mode_100,
@@ -2580,7 +2766,6 @@ impl eframe::App for RogApp {
             laptop_model,
         ) = self.sync_from_background();
 
-        // Only update egui style when theme changes (no per-frame Style allocation)
         let pal = get_palette(self.settings.ui_theme);
         if self.applied_theme_id != Some(self.settings.ui_theme) {
             apply_egui_theme(ctx, &pal);
@@ -2617,16 +2802,17 @@ impl eframe::App for RogApp {
             return;
         }
 
-        // ==================== BOTTOM STATUS BAR ====================
+        // ==================== BOTTOM STATUS BAR (Fixed height, never clipped!) ====================
         egui::TopBottomPanel::bottom("status_footer")
+            .exact_height(28.0)
             .frame(
                 egui::Frame::none()
                     .fill(pal.surface)
                     .stroke(egui::Stroke::new(1.0_f32, pal.card_border))
-                    .inner_margin(egui::Margin::symmetric(12.0, 5.0)),
+                    .inner_margin(egui::Margin::symmetric(12.0, 0.0)),
             )
             .show(ctx, |ui| {
-                ui.horizontal(|ui| {
+                ui.horizontal_centered(|ui| {
                     ui.label(
                         egui::RichText::new(&status_msg)
                             .size(11.0)
@@ -2634,8 +2820,8 @@ impl eframe::App for RogApp {
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.label(
-                            egui::RichText::new("v7.0")
-                                .size(10.8)
+                            egui::RichText::new("v7.1")
+                                .size(11.0)
                                 .strong()
                                 .color(pal.accent),
                         );
@@ -2643,7 +2829,7 @@ impl eframe::App for RogApp {
                 });
             });
 
-        // ==================== MAIN WINDOW v7.0 ====================
+        // ==================== MAIN WINDOW v7.1 ====================
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::none()
@@ -2651,7 +2837,7 @@ impl eframe::App for RogApp {
                     .inner_margin(egui::Margin::symmetric(12.0, 10.0)),
             )
             .show(ctx, |ui| {
-                // 1. TOP NAVIGATION BAR (Clean, zero broken emojis!)
+                // 1. TOP NAVIGATION BAR
                 ui.horizontal(|ui| {
                     ui.label(
                         egui::RichText::new("ROG")
@@ -2742,13 +2928,9 @@ impl eframe::App for RogApp {
                 });
 
                 ui.add_space(6.0);
-
-                // 2. LIVE TELEMETRY STRIP (Always visible across tabs)
                 self.render_telemetry_bar(ui, &stats, gpu_eco, &pal);
-
                 ui.add_space(8.0);
 
-                // 3. SCROLLABLE PAGE CONTENT (Zero clipping on any DPI/resolution!)
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| match self.page {
@@ -2777,10 +2959,17 @@ impl eframe::App for RogApp {
                             );
                         }
                         ViewPage::Lighting => {
-                            self.render_lighting(ui, &pal);
+                            self.render_lighting(ui, &pal, &hid_status);
                         }
                         ViewPage::Settings => {
-                            self.render_settings(ui, &pal, &stats, last_hid_code, &laptop_model);
+                            self.render_settings(
+                                ui,
+                                &pal,
+                                &stats,
+                                last_hid_code,
+                                &hid_status,
+                                &laptop_model,
+                            );
                         }
                     });
             });
@@ -2791,27 +2980,22 @@ impl eframe::App for RogApp {
     }
 }
 
-pub fn run_app(start_hidden: bool, preview_mode: bool) -> eframe::Result<()> {
+pub fn run_app(start_hidden: bool) -> eframe::Result<()> {
     let icon = Arc::new(build_rog_window_icon());
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([580.0, 690.0])
+            .with_inner_size([590.0, 700.0])
             .with_min_inner_size([540.0, 560.0])
             .with_resizable(true)
             .with_icon(icon),
         ..Default::default()
     };
-    let title = if preview_mode {
-        "ROG Control Center v7.0 (UI Preview)"
-    } else {
-        win32::WINDOW_TITLE
-    };
     eframe::run_native(
-        title,
+        win32::WINDOW_TITLE,
         options,
         Box::new(move |cc| {
             configure_native_fonts(&cc.egui_ctx);
-            Ok(Box::new(RogApp::new(start_hidden, preview_mode)))
+            Ok(Box::new(RogApp::new(start_hidden)))
         }),
     )
 }

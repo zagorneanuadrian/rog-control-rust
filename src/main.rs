@@ -15,11 +15,6 @@ use std::process::Command;
 fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().collect();
     let start_hidden = args.iter().any(|a| a == "--tray");
-    let preview_mode = args.iter().any(|a| a == "--preview");
-
-    if preview_mode {
-        return app::run_app(false, true);
-    }
 
     let existing = win32::get_main_hwnd();
     if !existing.is_null() {
@@ -37,5 +32,5 @@ fn main() -> eframe::Result<()> {
         return Ok(());
     }
 
-    app::run_app(start_hidden, false)
+    app::run_app(start_hidden)
 }

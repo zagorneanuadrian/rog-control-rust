@@ -11,9 +11,15 @@ pub struct AppSettings {
     pub battery_limit: u32,
     pub kbd_level: u8,
     pub rgb_color: [u8; 3],
-    pub aura_mode: u8,
-    pub aura_speed: u8, // 0 = Slow, 1 = Medium, 2 = Fast
-    pub cpu_boost: u8,  // 0 = Disabled, 1 = Efficient, 2 = Aggressive
+    pub rgb_color2: [u8; 3],
+    pub aura_mode: u8, // 0=Static, 1=Breathing, 2=Color Cycle, 3=Rainbow, 4=Strobe
+    pub aura_speed: u8,
+    pub lightbar_enabled: bool,
+    pub aura_boot_sleep: bool,
+    pub cpu_boost: u8,
+    pub ppt_enabled: bool,
+    pub ppt_spl_w: u32,
+    pub ppt_sppt_w: u32,
     pub cpu_curve: [u8; 8],
     pub gpu_curve: [u8; 8],
     pub auto_power_switch: bool,
@@ -33,9 +39,15 @@ impl Default for AppSettings {
             battery_limit: 80,
             kbd_level: 3,
             rgb_color: [235, 20, 45],
+            rgb_color2: [0, 0, 0],
             aura_mode: 0,
             aura_speed: 1,
+            lightbar_enabled: true,
+            aura_boot_sleep: false,
             cpu_boost: 2,
+            ppt_enabled: false,
+            ppt_spl_w: 45,
+            ppt_sppt_w: 65,
             cpu_curve: [20, 30, 40, 50, 65, 80, 90, 100],
             gpu_curve: [20, 30, 45, 55, 70, 85, 95, 100],
             auto_power_switch: true,
@@ -54,7 +66,7 @@ impl AppSettings {
         let cpu_s: Vec<String> = self.cpu_curve.iter().map(|v| v.to_string()).collect();
         let gpu_s: Vec<String> = self.gpu_curve.iter().map(|v| v.to_string()).collect();
         let content = format!(
-            "ui_theme={}\nperf_mode={}\nbattery_limit={}\nkbd_level={}\nrgb={},{},{}\naura_mode={}\naura_speed={}\ncpu_boost={}\ncpu_curve={}\ngpu_curve={}\nauto_power_switch={}\nauto_kill_ac={}\nshow_osd={}\nidle_kbd_off_mins={}\nalways_on_top={}\nboot_sound={}\npanel_overdrive={}\n",
+            "ui_theme={}\nperf_mode={}\nbattery_limit={}\nkbd_level={}\nrgb={},{},{}\nrgb2={},{},{}\naura_mode={}\naura_speed={}\nlightbar_enabled={}\naura_boot_sleep={}\ncpu_boost={}\nppt_enabled={}\nppt_spl_w={}\nppt_sppt_w={}\ncpu_curve={}\ngpu_curve={}\nauto_power_switch={}\nauto_kill_ac={}\nshow_osd={}\nidle_kbd_off_mins={}\nalways_on_top={}\nboot_sound={}\npanel_overdrive={}\n",
             self.ui_theme,
             self.perf_mode.min(2),
             self.battery_limit.clamp(40, 100),
@@ -62,9 +74,17 @@ impl AppSettings {
             self.rgb_color[0],
             self.rgb_color[1],
             self.rgb_color[2],
-            self.aura_mode.min(3),
+            self.rgb_color2[0],
+            self.rgb_color2[1],
+            self.rgb_color2[2],
+            self.aura_mode.min(4),
             self.aura_speed.min(2),
+            self.lightbar_enabled,
+            self.aura_boot_sleep,
             self.cpu_boost.min(2),
+            self.ppt_enabled,
+            self.ppt_spl_w.clamp(15, 80),
+            self.ppt_sppt_w.clamp(15, 80),
             cpu_s.join(","),
             gpu_s.join(","),
             self.auto_power_switch,
@@ -103,9 +123,20 @@ impl AppSettings {
                                 s.rgb_color = [p[0], p[1], p[2]];
                             }
                         }
-                        "aura_mode" => s.aura_mode = v.parse::<u8>().unwrap_or(0).min(3),
+                        "rgb2" => {
+                            let p: Vec<u8> = v.split(',').filter_map(|x| x.parse().ok()).collect();
+                            if p.len() == 3 {
+                                s.rgb_color2 = [p[0], p[1], p[2]];
+                            }
+                        }
+                        "aura_mode" => s.aura_mode = v.parse::<u8>().unwrap_or(0).min(4),
                         "aura_speed" => s.aura_speed = v.parse::<u8>().unwrap_or(1).min(2),
+                        "lightbar_enabled" => s.lightbar_enabled = v == "true",
+                        "aura_boot_sleep" => s.aura_boot_sleep = v == "true",
                         "cpu_boost" => s.cpu_boost = v.parse::<u8>().unwrap_or(2).min(2),
+                        "ppt_enabled" => s.ppt_enabled = v == "true",
+                        "ppt_spl_w" => s.ppt_spl_w = v.parse::<u32>().unwrap_or(45).clamp(15, 80),
+                        "ppt_sppt_w" => s.ppt_sppt_w = v.parse::<u32>().unwrap_or(65).clamp(15, 80),
                         "cpu_curve" => {
                             let p: Vec<u8> = v.split(',').filter_map(|x| x.parse().ok()).collect();
                             if p.len() == 8 {
