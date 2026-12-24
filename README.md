@@ -1,49 +1,34 @@
-# ROG Control Center (v7.1)
+# ROG Control Center v7.5 (Rust)
 
-A lightweight, native **Rust** control utility for **ASUS ROG** laptops on Windows (tuned and verified on **ROG Strix G513IM**, `VID_0B05 & PID_1866`) — built with `eframe`/`egui`, direct `\\.\ATKACPI` IOCTL calls, `hidapi` for Aura/Lightbar/Fn keys, and direct `nvml.dll` FFI telemetry.
+A lightweight, native Rust hardware control center for **ASUS ROG** laptops (tested & tuned for **ROG Strix G513IM**, Ryzen 7 4800H + RTX 3060) — replacing Armoury Crate with **0% CPU** and **~2–4 MB RAM** in the System Tray.
 
-## Features
+## What's New in v7.5
 
-- **Dashboard**
-  - Live telemetry bar (CPU temp/load/RPM, GPU temp/power/RPM or Eco 0W, RAM usage, AC/Battery charge rate & real WMI battery health).
-  - **Performance Profiles**: Silent / Performance / Turbo (`ACPI 0x00120075`).
-  - **GPU Mode**: Standard (NVIDIA dGPU Active) / Eco Mode (dGPU Off, 0W — `ACPI 0x00090020`), with deterministic `nvmlShutdown()` before disabling dGPU to prevent "GPU Busy" locks.
-  - **Quick Macro: Super Eco**: One-click Silent + Eco + 60 Hz + Keyboard Off.
-  - **Display & Battery Care**: 60 Hz / Max Hz switching, Panel Overdrive toggle (`ACPI 0x00050019`), Battery Charge Limit (40%–100%), and **Charge 100% Once** (Trip Mode).
-  - Live 60-second CPU/GPU thermal graph with legend and hover crosshair.
-- **Cooling**
-  - **BIOS Auto**, **Manual Fixed Speed (%)** (with NVML-aware thermal safety hysteresis: auto-boosts at `>= 78°C` and restores at `<= 72°C`), and **Interactive 8-Point Visual Fan Curve Editor** (drag points directly on the chart, live current-temperature line, plus **Load BIOS** factory curve reader).
-  - **CPU Turbo Boost** switcher (Disabled / Efficient / Aggressive).
-  - **Ryzen CPU Power Limits (SPL `0x001200A3` / sPPT `0x001200A0`)** in Watts (`15W–80W`) on supported ASUS ROG models.
-- **Lighting (ASUS N-KEY `PID_1866` Native Support)**
-  - Proper separation of `0x5A` (`Usage 0x76`) brightness/Fn channel and `0x5D` (`Usage 0x79`) Aura RGB/Lightbar channel with unlock handshake (`0x5D 0x05 0x20 0x31 0x00 0x1A`).
-  - **All 5 hardware Aura modes**: Static (`0x00`), Breathing (`0x01`, with configurable secondary pulse color), Color Cycle (`0x02`), Rainbow Wave (`0x03`), and true Strobe (`0x0A`).
-  - **Chassis Lightbar (ROG Strix Underglow)** & **Boot/Sleep Lighting** power toggles (`0x5D 0xBD 0x01`).
-  - Automatic cleanup of conflicting **`ROG Live Service`** + Armoury Crate bloatware while preserving `AsusOptimization`.
-  - **Idle Backlight Auto-Off** (works even when minimized to System Tray).
-- **Settings**
-  - **BIOS Boot Sound (POST Logo Chime)** toggle directly from Windows via `ASUS ACPI 0x00130022` — no need to enter BIOS/UEFI!
-  - **LCD Panel Overdrive (3ms)** toggle (`ACPI 0x00050019`).
-  - **Auto-Switch Profile & Refresh Rate** on AC plug / battery unplug (runs in background even in System Tray).
-  - Always-On-Top pin, OSD toast popups, 5 UI themes, and live HID diagnostics.
+- **True Zero-OpenGL Tray Daemon + On-Demand UI (`--ui`):** Single binary architecture. The background daemon runs pure Win32 (System Tray, OSD popups, global hotkeys, USB HID & AC/Battery automation) with **zero OpenGL and zero NVML loaded**. Pressing the **ROG Key** or clicking the tray icon opens the UI instantly; closing it or pressing **ROG Key** again exits the UI process completely and frees 100% of GPU/OpenGL/NVML memory.
+- **4 Selectable Dashboard Layouts (Live Switching in Settings):**
+  - **Classic Tabs** — Familiar v7.4 top-tab vertical layout.
+  - **Compact Deck** — G-Helper Pro style 2-column daily cockpit (zero scrolling) with gradient thermal chart.
+  - **Sidebar Dashboard** — Modern vertical left navigation rail + 4 live circular vector arc gauges (`CPU`, `GPU`, `RAM`, `Battery`).
+  - **Minimal Fluent (Windows 11)** — Soft `11px` rounded cards, slim horizontal metric progress bars, and pill tabs.
+  - All 4 layouts work seamlessly with all **5 color themes** (`ROG Crimson`, `Stealth Dark`, `Cyber Cyan`, `Slate Blue`, `Clean Light`).
+- **100% Event-Driven Keyboard Sync (`RegNotifyChangeKeyValue`):** Zero periodic registry polling — kernel-level notification syncs `Fn+F2` / `Fn+F3` brightness changes with 0 wakeups.
+- **Battery Remaining Time & Total Power Draw:** Live estimated time remaining (`~3h 20m`) and color-coded total system wattage (`-14.2W` on battery / `+28.4W` charging on AC) directly in the top telemetry bar and gauges.
+- **Startup & Tray Switches in Settings:** Enable/disable **Start with Windows** (`ROGControl_Admin`) and **Minimize to Tray on Launch** directly from Settings.
+- **Built-in GitHub Auto-Updater:** Check for new releases on `zagorneanuadrian/rog-control-rust` and download/install updates in one click from Settings.
 
-## Keyboard Shortcuts
+## Core Hardware Features
 
-| Shortcut | Action |
-|---|---|
-| `ROG Key` / `Ctrl + Shift + F12` | Toggle ROG Control Center window |
-| `Fn + F2` / `Fn + F3` | Keyboard brightness down / up |
-| `Fn + F4` / `Ctrl + Shift + F4` | Cycle all 5 Aura lighting modes |
-| `Fn + F5` / `Ctrl + Shift + F5` | Cycle Operating Profile (Silent / Performance / Turbo) |
+- **Direct `\\.\ATKACPI` Control:** Operating Profiles (`Silent`, `Performance`, `Turbo`), GPU Eco Mode (safely releases NVML before disabling dGPU), Battery Charge Limit (`40–100%` + `Charge 100% Once` Trip Mode), BIOS Boot Sound (`0x00130022`), LCD Panel Overdrive 3ms (`0x00050019`), and Ryzen CPU Power Limits (`SPL` / `sPPT`).
+- **Fan Control & Thermal Safety:** `BIOS Auto`, `Manual Fixed %` (with `>=78°C` daemon safety override), and interactive 8-point **Custom Fan Curve** (`Load BIOS` + safety floor enforced).
+- **ASUS USB HID Aura Engine (`VID_0B05`, `PID_1866`):** Fast Output Reports (`0x5D`), all 5 native modes (`Static`, `Breathing` with dual color, `Color Cycle`, `Rainbow`, `Strobe`), Top Keyboard + Chassis Lightbar + Boot/Sleep zone toggles, Windows 11 Dynamic Lighting switch, and Idle Auto-Off.
+- **Hardware Hotkeys:** Physical `ROG Key` (`0x38`) & `Ctrl+Shift+F12` toggle UI, `Fn+F2/F3` brightness, `Fn+F4` Aura cycle, `Fn+F5` profile cycle, plus **Always-On-Top Mini-HUD**.
 
 ## Building from Source
-
-Requires Rust (`edition = "2021"`) on Windows:
 
 ```powershell
 cargo build --release
 ```
 
-## Updating Existing Installation
+## Installing / Updating
 
-Run `release\Update-ROG-Control.bat` as Administrator to stop any older version + conflicting `ROG Live Service`, replace `C:\ROGControl\rog-control.exe` in-place (one single app bound to the ROG key), and launch **v7.1**.
+Run `Update-ROG-Control.bat` (installs `rog-control.exe` into `C:\ROGControl\` and starts `ROGControl_Admin`), or use **Settings → Updates (GitHub)** inside the app.
