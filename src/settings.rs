@@ -1,11 +1,16 @@
 use std::fs;
 use std::path::Path;
 
+pub const APP_VERSION: &str = "7.5.0";
 pub const SETTINGS_PATH: &str = r"D:\Apps\Armory VC\settings_v65.cfg";
+pub const DAEMON_CMD_PATH: &str = r"D:\Apps\Armory VC\.daemon_cmd";
+pub const DAEMON_STATE_PATH: &str = r"D:\Apps\Armory VC\.daemon_state";
 
 #[derive(Clone)]
 pub struct AppSettings {
     pub ui_theme: u8,
+    pub ui_layout: u8, // 0=Classic Tabs, 1=Compact Deck, 2=Sidebar Dashboard, 3=Minimal Fluent
+    pub start_minimized: bool,
     pub perf_mode: u32,
     pub battery_limit: u32,
     pub kbd_level: u8,
@@ -20,6 +25,9 @@ pub struct AppSettings {
     pub ppt_enabled: bool,
     pub ppt_spl_w: u32,
     pub ppt_sppt_w: u32,
+    pub fan_mode: u8, // 0=BIOS Auto, 1=Manual, 2=Custom Curve
+    pub manual_cpu_pct: u8,
+    pub manual_gpu_pct: u8,
     pub cpu_curve: [u8; 8],
     pub gpu_curve: [u8; 8],
     pub auto_power_switch: bool,
@@ -35,6 +43,8 @@ impl Default for AppSettings {
     fn default() -> Self {
         Self {
             ui_theme: 0,
+            ui_layout: 1, // Default to Compact Deck, Classic Tabs still selectable as 0
+            start_minimized: true,
             perf_mode: 0,
             battery_limit: 80,
             kbd_level: 3,
@@ -49,6 +59,9 @@ impl Default for AppSettings {
             ppt_enabled: false,
             ppt_spl_w: 45,
             ppt_sppt_w: 65,
+            fan_mode: 0,
+            manual_cpu_pct: 50,
+            manual_gpu_pct: 50,
             cpu_curve: [20, 30, 40, 50, 65, 80, 90, 100],
             gpu_curve: [20, 30, 45, 55, 70, 85, 95, 100],
             auto_power_switch: true,
@@ -67,8 +80,10 @@ impl AppSettings {
         let cpu_s: Vec<String> = self.cpu_curve.iter().map(|v| v.to_string()).collect();
         let gpu_s: Vec<String> = self.gpu_curve.iter().map(|v| v.to_string()).collect();
         let content = format!(
-            "ui_theme={}\nperf_mode={}\nbattery_limit={}\nkbd_level={}\nrgb={},{},{}\nrgb2={},{},{}\naura_mode={}\naura_speed={}\nkbd_zone_enabled={}\nlightbar_enabled={}\naura_boot_sleep={}\ncpu_boost={}\nppt_enabled={}\nppt_spl_w={}\nppt_sppt_w={}\ncpu_curve={}\ngpu_curve={}\nauto_power_switch={}\nauto_kill_ac={}\nshow_osd={}\nidle_kbd_off_mins={}\nalways_on_top={}\nboot_sound={}\npanel_overdrive={}\n",
-            self.ui_theme,
+            "ui_theme={}\nui_layout={}\nstart_minimized={}\nperf_mode={}\nbattery_limit={}\nkbd_level={}\nrgb={},{},{}\nrgb2={},{},{}\naura_mode={}\naura_speed={}\nkbd_zone_enabled={}\nlightbar_enabled={}\naura_boot_sleep={}\ncpu_boost={}\nppt_enabled={}\nppt_spl_w={}\nppt_sppt_w={}\nfan_mode={}\nmanual_cpu_pct={}\nmanual_gpu_pct={}\ncpu_curve={}\ngpu_curve={}\nauto_power_switch={}\nauto_kill_ac={}\nshow_osd={}\nidle_kbd_off_mins={}\nalways_on_top={}\nboot_sound={}\npanel_overdrive={}\n",
+            self.ui_theme.min(4),
+            self.ui_layout.min(3),
+            self.start_minimized,
             self.perf_mode.min(2),
             self.battery_limit.clamp(40, 100),
             self.kbd_level.min(3),
@@ -87,6 +102,9 @@ impl AppSettings {
             self.ppt_enabled,
             self.ppt_spl_w.clamp(15, 80),
             self.ppt_sppt_w.clamp(15, 80),
+            self.fan_mode.min(2),
+            self.manual_cpu_pct.min(100),
+            self.manual_gpu_pct.min(100),
             cpu_s.join(","),
             gpu_s.join(","),
             self.auto_power_switch,
@@ -111,6 +129,8 @@ impl AppSettings {
                     let v = v.trim();
                     match k.trim() {
                         "ui_theme" => s.ui_theme = v.parse::<u8>().unwrap_or(0).min(4),
+                        "ui_layout" => s.ui_layout = v.parse::<u8>().unwrap_or(1).min(3),
+                        "start_minimized" => s.start_minimized = v == "true",
                         "perf_mode" => {
                             let pm = v.parse::<u32>().unwrap_or(0);
                             s.perf_mode = if pm <= 2 { pm } else { 0 };
@@ -140,6 +160,9 @@ impl AppSettings {
                         "ppt_enabled" => s.ppt_enabled = v == "true",
                         "ppt_spl_w" => s.ppt_spl_w = v.parse::<u32>().unwrap_or(45).clamp(15, 80),
                         "ppt_sppt_w" => s.ppt_sppt_w = v.parse::<u32>().unwrap_or(65).clamp(15, 80),
+                        "fan_mode" => s.fan_mode = v.parse::<u8>().unwrap_or(0).min(2),
+                        "manual_cpu_pct" => s.manual_cpu_pct = v.parse::<u8>().unwrap_or(50).min(100),
+                        "manual_gpu_pct" => s.manual_gpu_pct = v.parse::<u8>().unwrap_or(50).min(100),
                         "cpu_curve" => {
                             let p: Vec<u8> = v.split(',').filter_map(|x| x.parse().ok()).collect();
                             if p.len() == 8 {

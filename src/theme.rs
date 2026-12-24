@@ -1,4 +1,5 @@
 use eframe::egui;
+use std::collections::VecDeque;
 
 #[derive(Clone, Copy)]
 pub struct ThemePalette {
@@ -114,6 +115,35 @@ pub fn get_palette(theme_id: u8) -> ThemePalette {
     }
 }
 
+/// Return palette refined for the active UI layout (e.g., Windows 11 Fluent uses softer 11px curves & subtler borders).
+pub fn get_palette_for_layout(theme_id: u8, layout_id: u8) -> ThemePalette {
+    let mut pal = get_palette(theme_id);
+    match layout_id {
+        1 => {
+            // Compact Deck: crisp modern 8px geometry
+            pal.rounding = pal.rounding.max(8.0);
+        }
+        2 => {
+            // Sidebar Dashboard: balanced 9px geometry
+            pal.rounding = pal.rounding.max(9.0);
+        }
+        3 => {
+            // Minimal Fluent (Windows 11): soft 11px cards + calmer subtle border contrast
+            pal.rounding = 11.0;
+            if !pal.is_light {
+                pal.card_border = egui::Color32::from_rgba_unmultiplied(
+                    pal.text_sub.r(),
+                    pal.text_sub.g(),
+                    pal.text_sub.b(),
+                    52,
+                );
+            }
+        }
+        _ => {}
+    }
+    pal
+}
+
 pub fn apply_egui_theme(ctx: &egui::Context, pal: &ThemePalette) {
     let mut style = (*ctx.style()).clone();
     style.visuals.dark_mode = !pal.is_light;
@@ -146,6 +176,21 @@ pub fn temp_color(temp: u32, pal: &ThemePalette) -> egui::Color32 {
     }
 }
 
+pub fn power_draw_color(ac_online: bool, rate_w: f32, pal: &ThemePalette) -> egui::Color32 {
+    if ac_online {
+        pal.ok
+    } else {
+        let draw = (-rate_w).max(0.0);
+        if draw >= 32.0 {
+            pal.danger
+        } else if draw >= 16.0 {
+            pal.warn
+        } else {
+            pal.ok
+        }
+    }
+}
+
 pub fn draw_card(ui: &mut egui::Ui, pal: &ThemePalette, add_contents: impl FnOnce(&mut egui::Ui)) {
     egui::Frame::none()
         .fill(pal.card_bg)
@@ -158,12 +203,37 @@ pub fn draw_card(ui: &mut egui::Ui, pal: &ThemePalette, add_contents: impl FnOnc
         });
 }
 
-pub fn section_header(ui: &mut egui::Ui, title: &str, badge: Option<(&str, egui::Color32)>, pal: &ThemePalette) {
+pub fn draw_card_compact(
+    ui: &mut egui::Ui,
+    pal: &ThemePalette,
+    add_contents: impl FnOnce(&mut egui::Ui),
+) {
+    egui::Frame::none()
+        .fill(pal.card_bg)
+        .stroke(egui::Stroke::new(1.0_f32, pal.card_border))
+        .rounding(egui::Rounding::same(pal.rounding))
+        .inner_margin(egui::Margin::symmetric(10.0, 8.0))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            add_contents(ui);
+        });
+}
+
+pub fn section_header(
+    ui: &mut egui::Ui,
+    title: &str,
+    badge: Option<(&str, egui::Color32)>,
+    pal: &ThemePalette,
+) {
     ui.horizontal(|ui| {
-        // Accent vertical indicator pill
         let (bar_rect, _) = ui.allocate_exact_size(egui::vec2(3.5, 14.0), egui::Sense::hover());
         ui.painter().rect_filled(bar_rect, 2.0, pal.accent);
-        ui.label(egui::RichText::new(title).size(13.0).strong().color(pal.text_main));
+        ui.label(
+            egui::RichText::new(title)
+                .size(13.0)
+                .strong()
+                .color(pal.text_main),
+        );
         if let Some((txt, col)) = badge {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 badge_pill(ui, txt, col, pal);
@@ -173,14 +243,22 @@ pub fn section_header(ui: &mut egui::Ui, title: &str, badge: Option<(&str, egui:
 }
 
 pub fn badge_pill(ui: &mut egui::Ui, text: &str, color: egui::Color32, pal: &ThemePalette) {
-    let fill = egui::Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), if pal.is_light { 28 } else { 36 });
+    let fill = egui::Color32::from_rgba_unmultiplied(
+        color.r(),
+        color.g(),
+        color.b(),
+        if pal.is_light { 28 } else { 36 },
+    );
     egui::Frame::none()
         .fill(fill)
-        .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 120)))
+        .stroke(egui::Stroke::new(
+            1.0_f32,
+            egui::Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 120),
+        ))
         .rounding(egui::Rounding::same(10.0))
         .inner_margin(egui::Margin::symmetric(8.0, 2.0))
         .show(ui, |ui| {
-            ui.label(egui::RichText::new(text).size(10.8).strong().color(color));
+            ui.label(egui::RichText::new(text).size(10.6).strong().color(color));
         });
 }
 
@@ -230,13 +308,16 @@ pub fn clickable_mode_tile(
         egui::Stroke::new(if active { 1.6_f32 } else { 1.0_f32 }, border_col),
     );
 
-    // Subtle top active indicator dot/bar
     if active {
         let ind = egui::Rect::from_center_size(
             egui::pos2(rect.center().x, rect.top() + 3.0),
             egui::vec2(26.0, 2.5),
         );
-        painter.rect_filled(ind, 2.0, egui::Color32::from_rgba_unmultiplied(255, 255, 255, 210));
+        painter.rect_filled(
+            ind,
+            2.0,
+            egui::Color32::from_rgba_unmultiplied(255, 255, 255, 210),
+        );
     }
 
     let title_col = if active {
@@ -252,25 +333,35 @@ pub fn clickable_mode_tile(
         pal.text_sub
     };
 
-    painter.text(
-        egui::pos2(rect.center().x, rect.center().y - 7.5),
-        egui::Align2::CENTER_CENTER,
-        title,
-        egui::FontId::proportional(13.5),
-        title_col,
-    );
-    painter.text(
-        egui::pos2(rect.center().x, rect.center().y + 10.0),
-        egui::Align2::CENTER_CENTER,
-        subtitle,
-        egui::FontId::proportional(10.8),
-        sub_col,
-    );
+    if subtitle.is_empty() {
+        painter.text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            title,
+            egui::FontId::proportional(12.8),
+            title_col,
+        );
+    } else {
+        painter.text(
+            egui::pos2(rect.center().x, rect.center().y - 7.5),
+            egui::Align2::CENTER_CENTER,
+            title,
+            egui::FontId::proportional(13.2),
+            title_col,
+        );
+        painter.text(
+            egui::pos2(rect.center().x, rect.center().y + 9.5),
+            egui::Align2::CENTER_CENTER,
+            subtitle,
+            egui::FontId::proportional(10.5),
+            sub_col,
+        );
+    }
 
     resp.clicked()
 }
 
-/// Clean modern iOS/Win11-style pill toggle switch.
+/// Clean modern Windows 11 / iOS pill toggle switch.
 pub fn toggle_switch(ui: &mut egui::Ui, on: &mut bool, enabled: bool, pal: &ThemePalette) -> bool {
     let desired_size = egui::vec2(42.0, 22.0);
     let sense = if enabled {
@@ -315,4 +406,264 @@ pub fn toggle_switch(ui: &mut egui::Ui, on: &mut bool, enabled: bool, pal: &Them
     painter.circle_filled(center, 0.72 * radius, knob_col);
 
     changed
+}
+
+/// Crisp slim horizontal progress bar used in Compact Deck & Minimal Fluent layouts.
+pub fn slim_progress_bar(
+    ui: &mut egui::Ui,
+    fraction: f32,
+    color: egui::Color32,
+    pal: &ThemePalette,
+    height: f32,
+) {
+    let frac = fraction.clamp(0.0, 1.0);
+    let width = ui.available_width().max(24.0);
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
+    let r = height * 0.5;
+    let painter = ui.painter();
+    painter.rect_filled(rect, r, pal.btn_inactive);
+    let fill_w = (rect.width() * frac).max(if frac > 0.01 { height } else { 0.0 });
+    if fill_w > 0.5 {
+        let fill_rect =
+            egui::Rect::from_min_size(rect.min, egui::vec2(fill_w.min(rect.width()), rect.height()));
+        painter.rect_filled(fill_rect, r, color);
+    }
+}
+
+/// Smooth vector circular arc gauge card for the Modern Sidebar Dashboard layout.
+pub fn circular_gauge_card(
+    ui: &mut egui::Ui,
+    title: &str,
+    main_val: &str,
+    sub_val: &str,
+    fraction: f32,
+    color: egui::Color32,
+    pal: &ThemePalette,
+    card_w: f32,
+) {
+    let frac = fraction.clamp(0.0, 1.0);
+    egui::Frame::none()
+        .fill(pal.card_bg)
+        .stroke(egui::Stroke::new(1.0_f32, pal.card_border))
+        .rounding(egui::Rounding::same(pal.rounding))
+        .inner_margin(egui::Margin::symmetric(8.0, 8.0))
+        .show(ui, |ui| {
+            ui.set_width((card_w - 18.0).max(96.0));
+            ui.vertical_centered(|ui| {
+                ui.label(
+                    egui::RichText::new(title)
+                        .size(10.8)
+                        .strong()
+                        .color(pal.text_sub),
+                );
+                ui.add_space(3.0);
+
+                let diam = 66.0;
+                let (rect, _) =
+                    ui.allocate_exact_size(egui::vec2(diam, diam), egui::Sense::hover());
+                let center = rect.center();
+                let radius = diam * 0.43;
+                let painter = ui.painter();
+
+                let start_angle = 135.0_f32.to_radians();
+                let sweep_total = 270.0_f32.to_radians();
+                let segs = 32usize;
+
+                // Track arc
+                let track_col = if pal.is_light {
+                    egui::Color32::from_rgb(222, 226, 235)
+                } else {
+                    egui::Color32::from_rgb(42, 46, 58)
+                };
+                let track_pts: Vec<egui::Pos2> = (0..=segs)
+                    .map(|i| {
+                        let a = start_angle + sweep_total * (i as f32 / segs as f32);
+                        egui::pos2(center.x + radius * a.cos(), center.y + radius * a.sin())
+                    })
+                    .collect();
+                for w in track_pts.windows(2) {
+                    painter.line_segment([w[0], w[1]], egui::Stroke::new(5.5_f32, track_col));
+                }
+
+                // Active value arc
+                let active_segs = ((segs as f32) * frac).round() as usize;
+                if active_segs >= 1 {
+                    let val_pts: Vec<egui::Pos2> = (0..=active_segs)
+                        .map(|i| {
+                            let a = start_angle + sweep_total * (i as f32 / segs as f32);
+                            egui::pos2(center.x + radius * a.cos(), center.y + radius * a.sin())
+                        })
+                        .collect();
+                    for w in val_pts.windows(2) {
+                        painter.line_segment([w[0], w[1]], egui::Stroke::new(5.5_f32, color));
+                    }
+                    if let Some(&tip) = val_pts.last() {
+                        painter.circle_filled(tip, 3.0, color);
+                    }
+                }
+
+                painter.text(
+                    egui::pos2(center.x, center.y - 1.0),
+                    egui::Align2::CENTER_CENTER,
+                    main_val,
+                    egui::FontId::proportional(14.0),
+                    pal.text_main,
+                );
+
+                ui.add_space(2.0);
+                ui.label(
+                    egui::RichText::new(sub_val)
+                        .size(10.2)
+                        .color(pal.text_sub),
+                );
+            });
+        });
+}
+
+/// Shared 60-second Live Thermal History chart with soft translucent area fill under curves & hover crosshair.
+pub fn draw_thermal_chart(
+    ui: &mut egui::Ui,
+    cpu_hist: &VecDeque<f32>,
+    gpu_hist: &VecDeque<f32>,
+    cpu_temp: u32,
+    gpu_temp: u32,
+    gpu_eco: u32,
+    height: f32,
+    pal: &ThemePalette,
+) {
+    ui.horizontal(|ui| {
+        let (bar_rect, _) = ui.allocate_exact_size(egui::vec2(3.5, 14.0), egui::Sense::hover());
+        ui.painter().rect_filled(bar_rect, 2.0, pal.accent);
+        ui.label(
+            egui::RichText::new("Live Thermal History (60s)")
+                .size(12.2)
+                .strong(),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let gpu_lbl = if gpu_eco == 1 {
+                "● GPU Eco (0W)".to_string()
+            } else {
+                format!("● GPU {}°C", gpu_temp)
+            };
+            ui.label(
+                egui::RichText::new(gpu_lbl)
+                    .size(11.0)
+                    .strong()
+                    .color(egui::Color32::from_rgb(46, 204, 113)),
+            );
+            ui.add_space(8.0);
+            ui.label(
+                egui::RichText::new(format!("● CPU {}°C", cpu_temp))
+                    .size(11.0)
+                    .strong()
+                    .color(egui::Color32::from_rgb(240, 62, 82)),
+            );
+        });
+    });
+
+    ui.add_space(4.0);
+    let desired = egui::vec2(ui.available_width(), height);
+    let (rect, response) = ui.allocate_exact_size(desired, egui::Sense::hover());
+    let painter = ui.painter_at(rect);
+
+    painter.rect_filled(rect, (pal.rounding - 2.0).max(4.0), pal.surface);
+    painter.rect_stroke(
+        rect,
+        (pal.rounding - 2.0).max(4.0),
+        egui::Stroke::new(1.0_f32, pal.card_border),
+    );
+
+    let plot_left = rect.left() + 34.0;
+    let plot_right = rect.right() - 8.0;
+    let plot_top = rect.top() + 8.0;
+    let plot_bottom = rect.bottom() - 8.0;
+    let plot_w = (plot_right - plot_left).max(10.0);
+    let plot_h = (plot_bottom - plot_top).max(10.0);
+
+    for temp_line in [40.0f32, 65.0, 90.0] {
+        let norm = ((temp_line - 20.0) / 80.0).clamp(0.0, 1.0);
+        let y = plot_bottom - norm * plot_h;
+        painter.line_segment(
+            [egui::pos2(plot_left, y), egui::pos2(plot_right, y)],
+            egui::Stroke::new(0.8_f32, pal.card_border),
+        );
+        painter.text(
+            egui::pos2(rect.left() + 5.0, y),
+            egui::Align2::LEFT_CENTER,
+            format!("{:.0}°", temp_line),
+            egui::FontId::proportional(9.8),
+            pal.text_sub,
+        );
+    }
+
+    let draw_series = |hist: &VecDeque<f32>, col: egui::Color32| {
+        if hist.len() < 2 {
+            return;
+        }
+        let step_x = plot_w / 59.0;
+        let pts: Vec<egui::Pos2> = hist
+            .iter()
+            .enumerate()
+            .map(|(i, &val)| {
+                let x = plot_left + (i as f32) * step_x;
+                let norm = ((val - 20.0) / 80.0).clamp(0.0, 1.0);
+                let y = plot_bottom - norm * plot_h;
+                egui::pos2(x, y)
+            })
+            .collect();
+
+        // Soft translucent vertical fill mesh under curve (sleek modern cockpit aesthetic)
+        let fill_top = egui::Color32::from_rgba_unmultiplied(
+            col.r(),
+            col.g(),
+            col.b(),
+            if pal.is_light { 34 } else { 42 },
+        );
+        let fill_bot = egui::Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 4);
+        let mut mesh = egui::Mesh::default();
+        for win in pts.windows(2) {
+            let base = mesh.vertices.len() as u32;
+            mesh.colored_vertex(win[0], fill_top);
+            mesh.colored_vertex(win[1], fill_top);
+            mesh.colored_vertex(egui::pos2(win[1].x, plot_bottom), fill_bot);
+            mesh.colored_vertex(egui::pos2(win[0].x, plot_bottom), fill_bot);
+            mesh.add_triangle(base, base + 1, base + 2);
+            mesh.add_triangle(base, base + 2, base + 3);
+        }
+        painter.add(egui::Shape::mesh(mesh));
+
+        for w in pts.windows(2) {
+            painter.line_segment([w[0], w[1]], egui::Stroke::new(2.0_f32, col));
+        }
+    };
+
+    if gpu_eco == 0 {
+        draw_series(gpu_hist, egui::Color32::from_rgb(46, 204, 113));
+    }
+    draw_series(cpu_hist, egui::Color32::from_rgb(240, 62, 82));
+
+    if let Some(mouse_pos) = response.hover_pos() {
+        if mouse_pos.x >= plot_left && mouse_pos.x <= plot_right {
+            let ratio = ((mouse_pos.x - plot_left) / plot_w).clamp(0.0, 1.0);
+            let idx = ((ratio * 59.0).round() as usize).min(59);
+            let x_snap = plot_left + (idx as f32 / 59.0) * plot_w;
+            painter.line_segment(
+                [egui::pos2(x_snap, plot_top), egui::pos2(x_snap, plot_bottom)],
+                egui::Stroke::new(1.0_f32, pal.text_sub),
+            );
+            let c_val = cpu_hist.get(idx).copied().unwrap_or(0.0);
+            let g_val = gpu_hist.get(idx).copied().unwrap_or(0.0);
+            let secs_ago = 59usize.saturating_sub(idx);
+            painter.text(
+                egui::pos2(plot_left + 6.0, plot_top + 2.0),
+                egui::Align2::LEFT_TOP,
+                format!(
+                    "-{}s  |  CPU: {:.0}°C  •  GPU: {:.0}°C",
+                    secs_ago, c_val, g_val
+                ),
+                egui::FontId::proportional(10.8),
+                pal.text_main,
+            );
+        }
+    }
 }

@@ -1,21 +1,24 @@
 use eframe::egui;
 use std::ffi::c_void;
+use std::fs;
 use std::os::windows::process::CommandExt;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 pub const WINDOW_TITLE: &str = "ROG Control Center";
-const WAKEUP_EVENT_NAME: &str = "Local\\ROGControlCenterWakeupV73";
+pub const DAEMON_MUTEX_NAME: &str = "Local\\ROGControlDaemonMutexV75";
+pub const UI_MUTEX_NAME: &str = "Local\\ROGControlUiMutexV75";
+pub const EV_DAEMON_CMD: &str = "Local\\ROGControlDaemonCmdV75";
+pub const EV_UI_CLOSE: &str = "Local\\ROGControlUiCloseV75";
+pub const EV_UI_SYNC: &str = "Local\\ROGControlUiSyncV75";
+pub const EV_UI_HUD_TOGGLE: &str = "Local\\ROGControlUiHudToggleV75";
+pub const GITHUB_REPO: &str = "zagorneanuadrian/rog-control-rust";
 
 pub static MAIN_HWND: AtomicUsize = AtomicUsize::new(0);
 pub static OSD_HWND: AtomicUsize = AtomicUsize::new(0);
-pub static WINDOW_HIDDEN: AtomicBool = AtomicBool::new(false);
-pub static MINI_HUD_ACTIVE: AtomicBool = AtomicBool::new(false);
 pub static PIN_ALWAYS_ON_TOP: AtomicBool = AtomicBool::new(false);
 pub static SHOW_OSD_ENABLED: AtomicBool = AtomicBool::new(true);
-pub static TRAY_ACTION: Mutex<Option<usize>> = Mutex::new(None);
-pub static HOTKEY_EVENT: Mutex<Option<usize>> = Mutex::new(None);
 static OSD_TEXT: Mutex<String> = Mutex::new(String::new());
 static EGUI_CTX: Mutex<Option<egui::Context>> = Mutex::new(None);
 
@@ -202,11 +205,17 @@ extern "system" {
     fn GetTickCount() -> u32;
     fn GetCurrentThreadId() -> u32;
     fn GetCurrentProcess() -> *mut c_void;
+    fn GetLastError() -> u32;
     fn SetProcessWorkingSetSize(
         hProcess: *mut c_void,
         dwMinimumWorkingSetSize: usize,
         dwMaximumWorkingSetSize: usize,
     ) -> i32;
+    fn CreateMutexW(
+        lpMutexAttributes: *mut c_void,
+        bInitialOwner: i32,
+        lpName: *const u16,
+    ) -> *mut c_void;
     fn CreateEventW(
         lpEventAttributes: *mut c_void,
         bManualReset: i32,
@@ -243,6 +252,7 @@ extern "system" {
 #[link(name = "user32")]
 extern "system" {
     fn FindWindowW(lpClassName: *const u16, lpWindowName: *const u16) -> *mut c_void;
+    fn IsWindow(hWnd: *mut c_void) -> i32;
     fn ShowWindow(hWnd: *mut c_void, nCmdShow: i32) -> i32;
     fn IsIconic(hWnd: *mut c_void) -> i32;
     fn IsWindowVisible(hWnd: *mut c_void) -> i32;
@@ -374,6 +384,7 @@ extern "system" {
 #[link(name = "shell32")]
 extern "system" {
     fn Shell_NotifyIconW(dwMessage: u32, lpData: *const NotifyIconDataW) -> i32;
+    fn IsUserAnAdmin() -> i32;
 }
 
 #[link(name = "advapi32")]
@@ -401,18 +412,85 @@ extern "system" {
         lpData: *const u8,
         cbData: u32,
     ) -> i32;
+    fn RegNotifyChangeKeyValue(
+        hKey: usize,
+        bWatchSubtree: i32,
+        dwNotifyFilter: u32,
+        hEvent: *mut c_void,
+        fAsynchronous: i32,
+    ) -> i32;
     fn RegCloseKey(hKey: usize) -> i32;
 }
 
 const HKEY_CURRENT_USER: usize = 0x8000_0001;
 const HKEY_LOCAL_MACHINE: usize = 0x8000_0002;
 const KEY_READ: u32 = 0x20019;
+const KEY_NOTIFY: u32 = 0x0010;
 const KEY_WRITE: u32 = 0x20006;
 const REG_SZ: u32 = 1;
 const REG_DWORD: u32 = 4;
+const REG_NOTIFY_CHANGE_LAST_SET: u32 = 0x0000_0004;
 
 pub fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+pub fn is_elevated_admin() -> bool {
+    unsafe { IsUserAnAdmin() != 0 }
+}
+
+/// Acquire a single-instance named mutex. Returns `Some(handle)` if first owner, `None` if already exists.
+pub fn try_acquire_named_mutex(name: &str) -> Option<usize> {
+    let w = to_wide(name);
+    unsafe {
+        let h = CreateMutexW(std::ptr::null_mut(), 1, w.as_ptr());
+        if h.is_null() {
+            return None;
+        }
+        if GetLastError() == 183 {
+            // ERROR_ALREADY_EXISTS
+            CloseHandle(h);
+            return None;
+        }
+        Some(h as usize)
+    }
+}
+
+pub fn create_named_event(name: &str) -> Option<usize> {
+    let w = to_wide(name);
+    unsafe {
+        let h = CreateEventW(std::ptr::null_mut(), 0, 0, w.as_ptr());
+        if h.is_null() {
+            None
+        } else {
+            Some(h as usize)
+        }
+    }
+}
+
+pub fn signal_named_event(name: &str) -> bool {
+    let w = to_wide(name);
+    unsafe {
+        let h = OpenEventW(0x0002, 0, w.as_ptr()); // EVENT_MODIFY_STATE
+        if !h.is_null() {
+            SetEvent(h);
+            CloseHandle(h);
+            return true;
+        }
+    }
+    false
+}
+
+pub fn wait_named_event(handle: usize, timeout_ms: u32) -> bool {
+    unsafe { WaitForSingleObject(handle as *mut c_void, timeout_ms) == 0 }
+}
+
+pub fn close_handle_raw(handle: usize) {
+    if handle != 0 {
+        unsafe {
+            CloseHandle(handle as *mut c_void);
+        }
+    }
 }
 
 pub fn set_egui_context(ctx: egui::Context) {
@@ -421,7 +499,6 @@ pub fn set_egui_context(ctx: egui::Context) {
     }
 }
 
-/// Clean flicker-free repaint request via egui's scheduler (no raw GDI WM_PAINT!).
 pub fn request_ui_paint() {
     if let Ok(g) = EGUI_CTX.lock() {
         if let Some(ref ctx) = *g {
@@ -430,53 +507,26 @@ pub fn request_ui_paint() {
     }
 }
 
-/// Signal the already-running instance via zero-CPU Win32 Named Event.
-pub fn signal_existing_instance_wakeup() -> bool {
-    let name = to_wide(WAKEUP_EVENT_NAME);
-    unsafe {
-        let ev = OpenEventW(0x0002, 0, name.as_ptr()); // EVENT_MODIFY_STATE
-        if !ev.is_null() {
-            SetEvent(ev);
-            CloseHandle(ev);
-            return true;
+pub fn close_egui_viewport() {
+    if let Ok(g) = EGUI_CTX.lock() {
+        if let Some(ref ctx) = *g {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            ctx.request_repaint();
         }
     }
-    false
 }
 
-/// Zero-CPU blocking listener waiting on Win32 Named Event for single-instance wakeup.
-pub fn spawn_wakeup_event_listener() {
-    std::thread::spawn(|| unsafe {
-        let name = to_wide(WAKEUP_EVENT_NAME);
-        let ev = CreateEventW(std::ptr::null_mut(), 0, 0, name.as_ptr());
-        if ev.is_null() {
-            return;
-        }
-        loop {
-            if WaitForSingleObject(ev, 0xFFFF_FFFF) == 0 {
-                bring_window_to_front_respecting_pin();
-            } else {
-                break;
-            }
-        }
-        CloseHandle(ev);
-    });
-}
-
-/// Release inactive working-set RAM pages when hidden in tray (drops footprint to a few MB).
 pub fn trim_working_set() {
     unsafe {
         SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
     }
 }
 
-/// Apply Windows 11 native DWM dark/light titlebar immediately to eliminate white flash.
 pub fn apply_dwm_dark_titlebar(dark: bool) {
     let hwnd = get_main_hwnd();
     if !hwnd.is_null() {
         let val: i32 = if dark { 1 } else { 0 };
         unsafe {
-            // DWMWA_USE_IMMERSIVE_DARK_MODE = 20
             DwmSetWindowAttribute(hwnd, 20, &val as *const i32 as *const c_void, 4);
         }
     }
@@ -597,6 +647,51 @@ pub fn sync_asus_kbd_level(level: u8) {
     );
 }
 
+/// 100% Event-Driven Registry watcher using kernel `RegNotifyChangeKeyValue` — ZERO periodic wakeups!
+pub fn spawn_asus_kbd_registry_watcher(on_level_change: impl Fn(u8) + Send + 'static) {
+    std::thread::spawn(move || {
+        let sub_w = to_wide(ASUS_KBD_REG_PATH);
+        let mut hkey: usize = 0;
+        let opened = unsafe {
+            RegOpenKeyExW(
+                HKEY_LOCAL_MACHINE,
+                sub_w.as_ptr(),
+                0,
+                KEY_READ | KEY_NOTIFY,
+                &mut hkey,
+            ) == 0
+        };
+        if !opened {
+            return;
+        }
+        let mut last_lvl = read_asus_kbd_level();
+        loop {
+            // Blocks completely in Windows kernel (0.000% CPU, 0 wakeups until ASUSOptimization writes!)
+            let res = unsafe {
+                RegNotifyChangeKeyValue(
+                    hkey,
+                    0,
+                    REG_NOTIFY_CHANGE_LAST_SET,
+                    std::ptr::null_mut(),
+                    0,
+                )
+            };
+            if res != 0 {
+                break;
+            }
+            if let Some(lvl) = read_asus_kbd_level() {
+                if last_lvl != Some(lvl) {
+                    last_lvl = Some(lvl);
+                    on_level_change(lvl);
+                }
+            }
+        }
+        unsafe {
+            RegCloseKey(hkey);
+        }
+    });
+}
+
 pub fn get_windows_dynamic_lighting() -> bool {
     reg_read_dword(
         HKEY_CURRENT_USER,
@@ -616,7 +711,6 @@ pub fn set_windows_dynamic_lighting(enabled: bool) -> bool {
     )
 }
 
-/// Instant 0.05ms Registry-only lookup for Battery Design Capacity (Wh) & Laptop Model — ZERO PowerShell!
 pub fn query_system_static_info_fast() -> (Option<f32>, Option<String>) {
     let design_wh = reg_read_string(
         HKEY_LOCAL_MACHINE,
@@ -645,10 +739,163 @@ pub fn query_system_static_info_fast() -> (Option<f32>, Option<String>) {
     (design_wh, model)
 }
 
+/// Query whether Windows Scheduled Task `ROGControl_Admin` (Start with Windows) is enabled.
+pub fn is_start_with_windows_enabled() -> bool {
+    let out = Command::new("schtasks")
+        .args(["/query", "/tn", "ROGControl_Admin", "/fo", "LIST", "/v"])
+        .creation_flags(0x08000000)
+        .output();
+    if let Ok(o) = out {
+        if o.status.success() {
+            let txt = String::from_utf8_lossy(&o.stdout);
+            for line in txt.lines() {
+                if line.to_ascii_lowercase().contains("scheduled task state") {
+                    return line.to_ascii_lowercase().contains("enabled");
+                }
+            }
+            return true;
+        }
+    }
+    false
+}
+
+/// Enable or disable `ROGControl_Admin` logon task directly from Settings.
+pub fn set_start_with_windows(enable: bool) -> Result<(), String> {
+    let flag = if enable { "/enable" } else { "/disable" };
+    let out = Command::new("schtasks")
+        .args(["/change", "/tn", "ROGControl_Admin", flag])
+        .creation_flags(0x08000000)
+        .output()
+        .map_err(|e| e.to_string())?;
+    if out.status.success() {
+        return Ok(());
+    }
+    if enable {
+        // Create task if it was deleted
+        let exe = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.to_str().map(|s| s.to_string()))
+            .unwrap_or_else(|| r"C:\ROGControl\rog-control.exe".to_string());
+        let create = Command::new("schtasks")
+            .args([
+                "/create",
+                "/tn",
+                "ROGControl_Admin",
+                "/tr",
+                &format!("\"{}\"", exe),
+                "/sc",
+                "ONLOGON",
+                "/rl",
+                "HIGHEST",
+                "/f",
+            ])
+            .creation_flags(0x08000000)
+            .output()
+            .map_err(|e| e.to_string())?;
+        if create.status.success() {
+            return Ok(());
+        }
+    }
+    Err("Failed to update Windows startup task (requires Admin).".into())
+}
+
+#[derive(Clone, Debug)]
+pub struct GitHubReleaseInfo {
+    pub tag: String,
+    pub download_url: String,
+    pub is_newer: bool,
+}
+
+fn parse_semver(tag: &str) -> (u32, u32, u32) {
+    let clean = tag.trim().trim_start_matches(['v', 'V']);
+    let mut parts = clean.split('.').filter_map(|p| p.parse::<u32>().ok());
+    (
+        parts.next().unwrap_or(0),
+        parts.next().unwrap_or(0),
+        parts.next().unwrap_or(0),
+    )
+}
+
+/// Check latest GitHub release on `zagorneanuadrian/rog-control-rust` on demand (only when user clicks).
+pub fn check_github_update(current_version: &str) -> Result<GitHubReleaseInfo, String> {
+    let script = format!(
+        "$ProgressPreference='SilentlyContinue'; $r = Invoke-RestMethod -Uri 'https://api.github.com/repos/{}/releases/latest' -Headers @{{'User-Agent'='ROGControl'}} -TimeoutSec 10; $asset = $r.assets | Where-Object {{ $_.name -eq 'rog-control.exe' }} | Select-Object -First 1; Write-Output \"$($r.tag_name)|$($asset.browser_download_url)\"",
+        GITHUB_REPO
+    );
+    let out = Command::new("powershell")
+        .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &script])
+        .creation_flags(0x08000000)
+        .output()
+        .map_err(|e| format!("Update check failed: {}", e))?;
+    if !out.status.success() {
+        return Err("Could not reach GitHub API (check internet connection).".into());
+    }
+    let line = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let (tag, url) = line
+        .split_once('|')
+        .ok_or_else(|| "Unexpected GitHub release response.".to_string())?;
+    let tag = tag.trim().to_string();
+    let url = url.trim().to_string();
+    if tag.is_empty() {
+        return Err("No GitHub releases found.".into());
+    }
+    let is_newer = parse_semver(&tag) > parse_semver(current_version);
+    Ok(GitHubReleaseInfo {
+        tag,
+        download_url: url,
+        is_newer,
+    })
+}
+
+/// Download `rog-control.exe` from GitHub Release, validate PE header, and cleanly replace `C:\ROGControl\rog-control.exe`.
+pub fn download_and_install_github_update(download_url: &str) -> Result<(), String> {
+    if !download_url.starts_with("https://github.com/")
+        && !download_url.starts_with("https://objects.githubusercontent.com/")
+    {
+        return Err("Invalid download URL.".into());
+    }
+    let temp_exe = r"C:\Windows\Temp\rog-control-new.exe";
+    let dl_script = format!(
+        "$ProgressPreference='SilentlyContinue'; Invoke-WebRequest -Uri '{}' -OutFile '{}' -UseBasicParsing -TimeoutSec 45",
+        download_url.replace('\'', "''"),
+        temp_exe
+    );
+    let out = Command::new("powershell")
+        .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &dl_script])
+        .creation_flags(0x08000000)
+        .output()
+        .map_err(|e| format!("Download failed: {}", e))?;
+    if !out.status.success() {
+        return Err("Failed to download update from GitHub.".into());
+    }
+    let bytes = fs::read(temp_exe).map_err(|_| "Downloaded file missing.".to_string())?;
+    if bytes.len() < 1_000_000 || &bytes[0..2] != b"MZ" {
+        let _ = fs::remove_file(temp_exe);
+        return Err("Downloaded binary failed integrity check.".into());
+    }
+
+    let helper_bat = r"C:\Windows\Temp\rog-control-selfupdate.bat";
+    let bat_content = format!(
+        "@echo off\r\ntimeout /t 1 /nobreak >nul\r\nschtasks /end /tn \"ROGControl_Admin\" >nul 2>&1\r\ntaskkill /F /IM rog-control.exe >nul 2>&1\r\ntimeout /t 1 /nobreak >nul\r\ncopy /Y \"{}\" \"C:\\ROGControl\\rog-control.exe\" >nul\r\ndel /Q \"{}\" >nul 2>&1\r\nschtasks /run /tn \"ROGControl_Admin\" >nul 2>&1\r\ndel /Q \"%~f0\" >nul 2>&1\r\n",
+        temp_exe, temp_exe
+    );
+    fs::write(helper_bat, bat_content).map_err(|e| e.to_string())?;
+    Command::new("cmd")
+        .args(["/C", "start", "", "/MIN", helper_bat])
+        .creation_flags(0x08000000)
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 pub fn get_main_hwnd() -> *mut c_void {
     let cached = MAIN_HWND.load(Ordering::SeqCst);
     if cached != 0 {
-        return cached as *mut c_void;
+        let h = cached as *mut c_void;
+        if unsafe { IsWindow(h) != 0 } {
+            return h;
+        }
+        MAIN_HWND.store(0, Ordering::SeqCst);
     }
     let title = to_wide(WINDOW_TITLE);
     let hwnd = unsafe { FindWindowW(std::ptr::null(), title.as_ptr()) };
@@ -656,6 +903,61 @@ pub fn get_main_hwnd() -> *mut c_void {
         MAIN_HWND.store(hwnd as usize, Ordering::SeqCst);
     }
     hwnd
+}
+
+pub fn bring_window_to_front_respecting_pin() {
+    let hwnd = get_main_hwnd();
+    if !hwnd.is_null() {
+        let keep_pinned = PIN_ALWAYS_ON_TOP.load(Ordering::SeqCst);
+        unsafe {
+            if IsIconic(hwnd) != 0 {
+                ShowWindow(hwnd, 9);
+            } else if IsWindowVisible(hwnd) == 0 {
+                ShowWindow(hwnd, 5);
+            }
+            let fg_hwnd = GetForegroundWindow();
+            let fg_tid = if !fg_hwnd.is_null() {
+                GetWindowThreadProcessId(fg_hwnd, std::ptr::null_mut())
+            } else {
+                0
+            };
+            let cur_tid = GetCurrentThreadId();
+            if fg_tid != 0 && fg_tid != cur_tid {
+                AttachThreadInput(fg_tid, cur_tid, 1);
+                BringWindowToTop(hwnd);
+                SetForegroundWindow(hwnd);
+                AttachThreadInput(fg_tid, cur_tid, 0);
+            } else {
+                BringWindowToTop(hwnd);
+                SetForegroundWindow(hwnd);
+            }
+            if keep_pinned {
+                SetWindowPos(
+                    hwnd,
+                    (-1isize) as *mut c_void,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0x0001 | 0x0002 | 0x0010,
+                );
+            }
+        }
+    }
+}
+
+pub fn apply_topmost_state(always_on_top: bool) {
+    let hwnd = get_main_hwnd();
+    if !hwnd.is_null() {
+        let insert_after = if always_on_top {
+            (-1isize) as *mut c_void
+        } else {
+            (-2isize) as *mut c_void
+        };
+        unsafe {
+            SetWindowPos(hwnd, insert_after, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010);
+        }
+    }
 }
 
 pub fn show_screen_osd_popup(message: &str) {
@@ -768,95 +1070,19 @@ unsafe extern "system" fn osd_wnd_proc(
     DefWindowProcW(hwnd, msg, w_param, l_param)
 }
 
-/// Smooth, flicker-free show & focus (no double ShowWindow, no TOPMOST bounce, no GDI WM_PAINT).
-pub fn bring_window_to_front_respecting_pin() {
-    let hwnd = get_main_hwnd();
+static TRAY_CALLBACK: Mutex<Option<Box<dyn Fn(usize) + Send>>> = Mutex::new(None);
+static TRAY_HWND: AtomicUsize = AtomicUsize::new(0);
+
+pub fn remove_tray_icon() {
+    let hwnd = TRAY_HWND.load(Ordering::SeqCst) as *mut c_void;
     if !hwnd.is_null() {
-        WINDOW_HIDDEN.store(false, Ordering::SeqCst);
-        let keep_pinned = PIN_ALWAYS_ON_TOP.load(Ordering::SeqCst);
         unsafe {
-            if IsIconic(hwnd) != 0 {
-                ShowWindow(hwnd, 9); // SW_RESTORE
-            } else if IsWindowVisible(hwnd) == 0 {
-                ShowWindow(hwnd, 5); // SW_SHOW
-            }
-
-            let fg_hwnd = GetForegroundWindow();
-            let fg_tid = if !fg_hwnd.is_null() {
-                GetWindowThreadProcessId(fg_hwnd, std::ptr::null_mut())
-            } else {
-                0
-            };
-            let cur_tid = GetCurrentThreadId();
-
-            if fg_tid != 0 && fg_tid != cur_tid {
-                AttachThreadInput(fg_tid, cur_tid, 1);
-                BringWindowToTop(hwnd);
-                SetForegroundWindow(hwnd);
-                AttachThreadInput(fg_tid, cur_tid, 0);
-            } else {
-                BringWindowToTop(hwnd);
-                SetForegroundWindow(hwnd);
-            }
-
-            if keep_pinned {
-                SetWindowPos(
-                    hwnd,
-                    (-1isize) as *mut c_void,
-                    0,
-                    0,
-                    0,
-                    0,
-                    0x0001 | 0x0002 | 0x0010, // SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE
-                );
-            }
+            let mut nid: NotifyIconDataW = std::mem::zeroed();
+            nid.cb_size = std::mem::size_of::<NotifyIconDataW>() as u32;
+            nid.h_wnd = hwnd;
+            nid.u_id = 1;
+            Shell_NotifyIconW(2, &nid);
         }
-        request_ui_paint();
-    }
-}
-
-/// Clean toggle for both Physical ROG Key (0x38) and Ctrl+Shift+F12:
-/// if open/visible -> hide immediately to tray; if hidden/minimized -> show & focus smoothly.
-pub fn toggle_main_window() {
-    let hwnd = get_main_hwnd();
-    if hwnd.is_null() {
-        return;
-    }
-    let currently_hidden = WINDOW_HIDDEN.load(Ordering::SeqCst)
-        || unsafe { IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 };
-
-    if currently_hidden {
-        bring_window_to_front_respecting_pin();
-        if let Ok(mut act) = TRAY_ACTION.lock() {
-            *act = Some(1);
-        }
-    } else {
-        hide_main_window_to_tray();
-    }
-}
-
-pub fn apply_topmost_state(always_on_top: bool) {
-    let hwnd = get_main_hwnd();
-    if !hwnd.is_null() {
-        let insert_after = if always_on_top {
-            (-1isize) as *mut c_void
-        } else {
-            (-2isize) as *mut c_void
-        };
-        unsafe {
-            SetWindowPos(hwnd, insert_after, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010);
-        }
-    }
-}
-
-pub fn hide_main_window_to_tray() {
-    let hwnd = get_main_hwnd();
-    if !hwnd.is_null() {
-        WINDOW_HIDDEN.store(true, Ordering::SeqCst);
-        unsafe {
-            ShowWindow(hwnd, 0);
-        }
-        trim_working_set();
     }
 }
 
@@ -875,17 +1101,19 @@ unsafe extern "system" fn tray_wnd_proc(
     const MF_STRING: u32 = 0x0000;
     const MF_SEPARATOR: u32 = 0x0800;
 
+    let dispatch = |code: usize| {
+        if let Ok(cb) = TRAY_CALLBACK.lock() {
+            if let Some(ref f) = *cb {
+                f(code);
+            }
+        }
+    };
+
     if msg == WM_HOTKEY {
         match w_param {
-            1 | 2 => {
-                toggle_main_window();
-            }
-            id @ (3 | 4) => {
-                if let Ok(mut hk) = HOTKEY_EVENT.lock() {
-                    *hk = Some(id);
-                }
-                request_ui_paint();
-            }
+            1 | 2 => dispatch(1), // Toggle UI
+            3 => dispatch(103),   // Ctrl+Shift+F4 Aura
+            4 => dispatch(104),   // Ctrl+Shift+F5 Profile
             _ => {}
         }
         return 0;
@@ -894,14 +1122,14 @@ unsafe extern "system" fn tray_wnd_proc(
     if msg == WM_TRAY {
         let event = l_param & 0xFFFF;
         if event == WM_LBUTTONUP {
-            toggle_main_window();
+            dispatch(1);
         } else if event == WM_RBUTTONUP {
             let menu = CreatePopupMenu();
             AppendMenuW(
                 menu,
                 MF_STRING,
                 1,
-                to_wide("Show / Hide ROG Control Center (ROG Key)").as_ptr(),
+                to_wide("Open / Close ROG Control Center (ROG Key)").as_ptr(),
             );
             AppendMenuW(menu, MF_STRING, 2, to_wide("Toggle Mini-HUD").as_ptr());
             AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
@@ -946,22 +1174,8 @@ unsafe extern "system" fn tray_wnd_proc(
             ) as usize;
             DestroyMenu(menu);
 
-            if cmd == 99 {
-                let mut nid: NotifyIconDataW = std::mem::zeroed();
-                nid.cb_size = std::mem::size_of::<NotifyIconDataW>() as u32;
-                nid.h_wnd = hwnd;
-                nid.u_id = 1;
-                Shell_NotifyIconW(2, &nid);
-                std::process::exit(0);
-            } else if cmd > 0 {
-                if cmd == 1 {
-                    toggle_main_window();
-                } else {
-                    if let Ok(mut act) = TRAY_ACTION.lock() {
-                        *act = Some(cmd);
-                    }
-                    request_ui_paint();
-                }
+            if cmd > 0 {
+                dispatch(cmd);
             }
         }
         return 0;
@@ -969,9 +1183,13 @@ unsafe extern "system" fn tray_wnd_proc(
     DefWindowProcW(hwnd, msg, w_param, l_param)
 }
 
-pub fn spawn_system_tray_and_osd_thread() {
-    std::thread::spawn(|| unsafe {
-        let class_name = to_wide("ROGControlTrayClassV73");
+/// Pure Win32 System Tray + OSD + Global Hotkeys loop (ZERO OpenGL, runs on daemon main thread!).
+pub fn run_tray_and_osd_message_loop(on_action: impl Fn(usize) + Send + 'static) {
+    if let Ok(mut cb) = TRAY_CALLBACK.lock() {
+        *cb = Some(Box::new(on_action));
+    }
+    unsafe {
+        let class_name = to_wide("ROGControlTrayClassV75");
         let wc = WndClassW {
             style: 0,
             lpfn_wnd_proc: tray_wnd_proc,
@@ -989,7 +1207,7 @@ pub fn spawn_system_tray_and_osd_thread() {
         let hwnd = CreateWindowExW(
             0,
             class_name.as_ptr(),
-            to_wide("ROGTrayHiddenV73").as_ptr(),
+            to_wide("ROGTrayHiddenV75").as_ptr(),
             0,
             0,
             0,
@@ -1000,8 +1218,9 @@ pub fn spawn_system_tray_and_osd_thread() {
             std::ptr::null_mut(),
             std::ptr::null_mut(),
         );
+        TRAY_HWND.store(hwnd as usize, Ordering::SeqCst);
 
-        let osd_class = to_wide("ROGControlOSDPopupClassV73");
+        let osd_class = to_wide("ROGControlOSDPopupClassV75");
         let osd_wc = WndClassW {
             style: 0x0002 | 0x0001,
             lpfn_wnd_proc: osd_wnd_proc,
@@ -1064,23 +1283,22 @@ pub fn spawn_system_tray_and_osd_thread() {
         nid.u_callback_message = 0x0400 + 1;
         nid.h_icon = h_icon;
 
-        let tip = to_wide("ROG Control Center v7.3 (ROG Key / Ctrl+Shift+F12)");
+        let tip = to_wide("ROG Control Center v7.5 (ROG Key / Ctrl+Shift+F12)");
         for (i, &c) in tip.iter().take(127).enumerate() {
             nid.sz_tip[i] = c;
         }
 
         Shell_NotifyIconW(0, &nid);
+        trim_working_set();
 
         let mut msg: Msg = std::mem::zeroed();
         while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
-    });
+    }
 }
 
-/// Fast startup check: skips spawning PowerShell completely if all conflicting ASUS services
-/// are already disabled (`Start == 4` in HKLM\SYSTEM\CurrentControlSet\Services).
 pub fn kill_armoury_crate_bloatware_if_needed(force: bool) {
     let services = [
         "ArmouryCrateService",
@@ -1095,7 +1313,7 @@ pub fn kill_armoury_crate_bloatware_if_needed(force: bool) {
         let any_enabled = services.iter().any(|svc| {
             let key = format!(r"SYSTEM\CurrentControlSet\Services\{}", svc);
             match reg_read_dword(HKEY_LOCAL_MACHINE, &key, "Start") {
-                Some(start_type) => start_type != 4, // 4 = Disabled
+                Some(start_type) => start_type != 4,
                 None => false,
             }
         });
@@ -1126,7 +1344,6 @@ pub fn kill_armoury_crate_bloatware_if_needed(force: bool) {
     });
 }
 
-/// Native powercfg.exe calls (no PowerShell overhead — 20x faster!).
 pub fn set_cpu_turbo_boost(mode: u8) {
     let val = match mode {
         0 => "0",
@@ -1266,7 +1483,9 @@ pub struct BatterySample {
     pub ac_online: bool,
     pub percent: u8,
     pub rate_w: f32,
+    pub remaining_wh: f32,
     pub full_wh: f32,
+    pub est_secs: Option<u32>,
 }
 
 pub fn query_battery() -> BatterySample {
@@ -1290,11 +1509,49 @@ pub fn query_battery() -> BatterySample {
     } else {
         0.0
     };
+    let remaining_wh = if batt_state.remaining_capacity > 0 {
+        (batt_state.remaining_capacity as f32) / 1000.0
+    } else {
+        full_wh * (percent as f32 / 100.0)
+    };
+
+    // Estimate remaining time on battery (or time to full on AC when charging > 1.5W)
+    let est_secs = if !ac_online {
+        if batt_state.estimated_time > 60 && batt_state.estimated_time < 86_400 * 3 {
+            Some(batt_state.estimated_time)
+        } else if sps.battery_life_time > 60 && sps.battery_life_time < 86_400 * 3 {
+            Some(sps.battery_life_time)
+        } else if rate_w < -1.0 && remaining_wh > 0.1 {
+            let secs = ((remaining_wh / (-rate_w)) * 3600.0) as u32;
+            Some(secs.clamp(60, 86_400 * 2))
+        } else {
+            None
+        }
+    } else if rate_w > 1.5 && full_wh > remaining_wh {
+        let secs = (((full_wh - remaining_wh) / rate_w) * 3600.0) as u32;
+        Some(secs.clamp(60, 86_400))
+    } else {
+        None
+    };
+
     BatterySample {
         ac_online,
         percent,
         rate_w,
+        remaining_wh,
         full_wh,
+        est_secs,
+    }
+}
+
+pub fn format_duration_hm(secs: u32) -> String {
+    let total_mins = secs / 60;
+    let h = total_mins / 60;
+    let m = total_mins % 60;
+    if h > 0 {
+        format!("~{}h {:02}m", h, m)
+    } else {
+        format!("~{}m", m.max(1))
     }
 }
 
